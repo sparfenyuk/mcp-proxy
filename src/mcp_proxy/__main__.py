@@ -382,7 +382,7 @@ def _handle_sse_client_mode(
             client_secret=client_secret,
             token_url=token_url,
         )
-    elif client_id or client_secret or token_url:
+    elif client_id is not None or client_secret is not None or token_url is not None:
         logger.error(
             "OAuth2 client credentials require all of --client-id, --client-secret, "
             "and --token-url",

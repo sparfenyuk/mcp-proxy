@@ -10,7 +10,7 @@ from http import HTTPStatus
 from unittest.mock import Mock, patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, BasicAuth, DigestAuth
 from httpx_auth import OAuth2ClientCredentials
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
@@ -338,46 +338,103 @@ def test_initialization_timeout_settings(parser: ArgumentParser, value: str | No
 @pytest.mark.parametrize(
     "oauth_flags",
     [
-        ["--client-id", "cid"],
-        ["--client-secret", "secret"],
-        ["--token-url", "https://example.com/token"],
-        ["--client-id", "cid", "--token-url", "https://example.com/token"],
-        ["--client-id", "cid", "--client-secret", "secret"],
-        ["--client-secret", "secret", "--token-url", "https://example.com/token"],
+        ["--client-id", "client-id-value"],
+        ["--client-secret", "client-secret-value"],
+        ["--token-url", "https://tokens.example/oauth"],
+        ["--client-id", "client-id-value", "--token-url", "https://tokens.example/oauth"],
+        ["--client-id", "client-id-value", "--client-secret", "client-secret-value"],
+        ["--client-secret", "client-secret-value", "--token-url", "https://tokens.example/oauth"],
+        ["--client-id", ""],
+        ["--client-secret", ""],
+        ["--token-url", ""],
+        ["--client-id", "", "--client-secret", "", "--token-url", ""],
+        [
+            "--client-id",
+            "",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "https://tokens.example/oauth",
+        ],
+        [
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "",
+            "--token-url",
+            "https://tokens.example/oauth",
+        ],
+        [
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "",
+        ],
+        ["--client-id", "", "--client-secret", "", "--token-url", "https://tokens.example/oauth"],
+        ["--client-id", "", "--client-secret", "client-secret-value", "--token-url", ""],
+        ["--client-id", "client-id-value", "--client-secret", "", "--token-url", ""],
     ],
 )
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
 def test_partial_oauth2_flags_exit_without_connecting(
     parser: ArgumentParser,
     oauth_flags: list[str],
+    transport: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A partial OAuth2 trio must fail fast instead of connecting without auth."""
 
     async def must_not_connect(*_args: t.Any, **_kwargs: t.Any) -> None:  # noqa: ANN401
         pytest.fail("partial OAuth2 flags must not start a client connection")
 
-    args = parser.parse_args([*oauth_flags, "https://example.com/sse"])
+    args = parser.parse_args(["--transport", transport, *oauth_flags, "https://example.com/mcp"])
     monkeypatch.setattr(cli, "run_sse_client", must_not_connect)
-    with pytest.raises(SystemExit):
+    monkeypatch.setattr(cli, "run_streamablehttp_client", must_not_connect)
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(SystemExit) as exc_info,
+    ):
         _handle_sse_client_mode(args, logging.getLogger(__name__))
 
+    assert exc_info.value.code == 1
+    assert "OAuth2 client credentials require all" in caplog.text
+    assert "client-id-value" not in caplog.text
+    assert "client-secret-value" not in caplog.text
+    assert "https://tokens.example/oauth" not in caplog.text
 
-def test_complete_oauth2_flags_build_client_credentials_auth(
+
+@pytest.mark.parametrize(
+    ("auth_flags", "expected_auth"),
+    [
+        ([], None),
+        (["--username", "user", "--password", "password"], BasicAuth),
+        (["--username", "user", "--password", "password", "--digest"], DigestAuth),
+        (
+            [
+                "--client-id",
+                "client-id-value",
+                "--client-secret",
+                "client-secret-value",
+                "--token-url",
+                "https://tokens.example/oauth",
+            ],
+            OAuth2ClientCredentials,
+        ),
+    ],
+)
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_client_auth_modes_dispatch_without_connecting(
     parser: ArgumentParser,
+    auth_flags: list[str],
+    expected_auth: type | None,
+    transport: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """All three OAuth2 flags together build an OAuth2 client-credentials auth handler."""
-    args = parser.parse_args(
-        [
-            "--client-id",
-            "cid",
-            "--client-secret",
-            "secret",
-            "--token-url",
-            "https://example.com/token",
-            "https://example.com/sse",
-        ],
-    )
+    """Supported auth modes retain their auth object and transport dispatch."""
+    args = parser.parse_args(["--transport", transport, *auth_flags, "https://example.com/mcp"])
     captured: dict[str, t.Any] = {}
 
     async def capture_run(
@@ -388,6 +445,21 @@ def test_complete_oauth2_flags_build_client_credentials_auth(
     ) -> None:
         captured["auth"] = auth
 
-    monkeypatch.setattr(cli, "run_sse_client", capture_run)
+    async def must_not_connect(*_args: t.Any, **_kwargs: t.Any) -> None:  # noqa: ANN401
+        pytest.fail("the other transport must not start a client connection")
+
+    monkeypatch.setattr(
+        cli,
+        "run_sse_client",
+        capture_run if transport == "sse" else must_not_connect,
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_streamablehttp_client",
+        capture_run if transport == "streamablehttp" else must_not_connect,
+    )
     _handle_sse_client_mode(args, logging.getLogger(__name__))
-    assert isinstance(captured["auth"], OAuth2ClientCredentials)
+    if expected_auth is None:
+        assert captured["auth"] is None
+    else:
+        assert isinstance(captured["auth"], expected_auth)
