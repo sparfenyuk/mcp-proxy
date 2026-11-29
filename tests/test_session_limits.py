@@ -14,6 +14,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
 
 from mcp_proxy.__main__ import _create_mcp_settings, _setup_argument_parser
+from mcp_proxy.config_loader import load_proxy_options_from_file
 from mcp_proxy.mcp_server import MCPServerSettings, create_single_instance_routes
 
 
@@ -69,6 +70,17 @@ def test_explicit_numeric_zero_or_none_disables_idle_timeout(explicit_zero: str)
     """Maintain support for explicitly disabling cleanup without allowing underflow."""
     settings = _settings("--session-idle-timeout", explicit_zero)
     assert settings.session_idle_timeout is None
+
+
+@pytest.mark.parametrize(
+    "invalid_exponent", ["0e999999999999999999999", "1e-999999999999999999999"]
+)
+def test_idle_timeout_rejects_decimal_exponents_outside_supported_range(
+    invalid_exponent: str,
+) -> None:
+    """An exponent that float treats as zero but Decimal cannot parse must fail closed."""
+    with pytest.raises(SystemExit):
+        _setup_argument_parser().parse_args(["--session-idle-timeout", invalid_exponent, "uvx"])
 
 
 def test_declared_mcp_sdk_minimum_supports_configurable_limits() -> None:
@@ -218,6 +230,14 @@ def _config(tmp_path: Path, options: object) -> str:
     path = tmp_path / "servers.json"
     path.write_text(json.dumps({"mcpServers": {}, "mcpProxy": options}), encoding="utf-8")
     return str(path)
+
+
+def test_proxy_options_reject_non_object_json_root(tmp_path: Path) -> None:
+    """The global mcpProxy reader must reject JSON arrays, even before named-server parsing."""
+    path = tmp_path / "root-array.json"
+    path.write_text(json.dumps([{"mcpProxy": {"max_sessions": 4}}]), encoding="utf-8")
+    with pytest.raises(TypeError, match="Named-server configuration must be a JSON object"):
+        load_proxy_options_from_file(path)
 
 
 def test_named_config_and_cli_precedence(tmp_path: Path) -> None:
