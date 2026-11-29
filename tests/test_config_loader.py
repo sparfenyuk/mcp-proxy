@@ -305,9 +305,19 @@ def test_server_entry_invalid_env_type(
 
 
 @patch("mcp_proxy.config_loader.logger")
+@pytest.mark.parametrize(
+    "server_config",
+    [
+        {"args": ["hello"]},
+        {"command": "echo", "args": "not a list"},
+        {"command": "echo", "args": [], "env": {"A": 1}},
+    ],
+    ids=["missing-command", "invalid-args", "invalid-env"],
+)
 def test_server_entry_empty_name_skipped(
     mock_logger: Mock,
     create_temp_config_file: Callable[[dict[str, t.Any]], str],
+    server_config: dict[str, t.Any],
 ) -> None:
     """Test handling of a server entry with an empty name.
 
@@ -317,7 +327,7 @@ def test_server_entry_empty_name_skipped(
     """
     config_content = {
         "mcpServers": {
-            "": {"command": "echo", "args": ["hello"]},
+            "": server_config,
             "server_good": {"command": "echo", "args": ["hi"]},
         },
     }
@@ -325,7 +335,7 @@ def test_server_entry_empty_name_skipped(
     loaded_params = load_named_server_configs_from_file(tmp_config_path, {})
     assert "" not in loaded_params
     assert "server_good" in loaded_params
-    mock_logger.warning.assert_called_with(
+    mock_logger.warning.assert_called_once_with(
         "Skipping named server entry with an empty name in config.",
     )
 

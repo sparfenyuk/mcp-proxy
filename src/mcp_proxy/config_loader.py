@@ -33,8 +33,11 @@ def _validated_entry(
         A ``(command, args, env)`` tuple with narrowed types when the
         entry is valid, or None when it was skipped.
     """
-    if not command:
-        logger.warning("Named server '%s' from config is missing 'command'. Skipping.", name)
+    if not name or not command:
+        if not name:
+            logger.warning("Skipping named server entry with an empty name in config.")
+        else:
+            logger.warning("Named server '%s' from config is missing 'command'. Skipping.", name)
         return None
     if not isinstance(command, str):
         logger.warning(
@@ -128,9 +131,6 @@ def load_named_server_configs_from_file(
             continue
         if not server_config.get("enabled", True):  # Default to True if 'enabled' is not present
             logger.info("Named server '%s' from config is not enabled. Skipping.", name)
-            continue
-        if not name:
-            logger.warning("Skipping named server entry with an empty name in config.")
             continue
 
         command = server_config.get("command")
