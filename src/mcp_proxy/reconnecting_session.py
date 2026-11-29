@@ -235,7 +235,10 @@ class ReconnectingClientSession:
             connection = self._connection
             if connection is None:
                 raise RuntimeError(_NOT_CONNECTED)
-            if connection.observer.lost.is_set():
+            if connection.observer.lost.is_set() or connection.finished.is_set():
+                # A disconnected transport may finish without a 404 response.
+                # Reconnect only for the NEXT admitted operation, never replay
+                # the call that was in flight when this generation ended.
                 if self._stateful_operations_used:
                     self._permanent_error = _STATE_LOST
                     self._retire_once(connection)
