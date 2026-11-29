@@ -9,6 +9,7 @@ import anyio
 import httpx
 import pytest
 from mcp import types
+from typing_extensions import Self
 
 import mcp_proxy.sse_client as sse_module
 from mcp_proxy.reconnecting_session import ReconnectingClientSession, SessionObserver
@@ -51,7 +52,7 @@ async def test_sse_reconnects_after_transport_exit_without_replaying_call(  # no
         def __init__(self, _read: object, generation: int) -> None:
             self.generation = generation
 
-        async def __aenter__(self) -> "FakeClientSession":
+        async def __aenter__(self) -> Self:
             return self
 
         async def __aexit__(self, *_args: object) -> None:
