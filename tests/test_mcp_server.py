@@ -12,6 +12,7 @@ import signal
 import socket
 import sys
 import typing as t
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -27,17 +28,21 @@ from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client, streamablehttp_client
 from mcp.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import McpError
 from sse_starlette import sse as sse_module
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.routing import BaseRoute
 
 from mcp_proxy.__main__ import _setup_logging
 from mcp_proxy.httpx_client import custom_httpx_client
 from mcp_proxy.mcp_server import (
     DEFAULT_EXPOSE_HEADERS,
     MCPServerSettings,
+    _attach_deferred_sigterm,
+    _serve_mcp_server,
     _StdioExitWatch,
     create_single_instance_routes,
     run_mcp_server,
@@ -2488,6 +2493,147 @@ async def test_cli_sigint_exits_without_traceback(tmp_path: Path) -> None:
     assert "KeyboardInterrupt" not in output
     await _wait_for_file(child_stopped)
     _assert_pid_reaped(child_pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX subprocess SIGTERM")
+async def test_sigterm_reaps_busy_stdio_child_before_proxy_exit(tmp_path: Path) -> None:
+    """A backend blocked in a synchronous call must not survive SIGTERM."""
+    child_pid_file = tmp_path / "child-pid"
+    busy_file = tmp_path / "tool-call-entered"
+    backend_script = tmp_path / "busy_stdio.py"
+    backend_script.write_text(
+        _initialization_timeout_stdio_server_script(
+            tmp_path, initialize_delay=0, tool_call_delay=600
+        )
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    process = await _start_stdio_proxy(backend_script, port)
+    request_task: asyncio.Task[httpx.Response] | None = None
+    orphaned = False
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        await _wait_for_proxy_ready(base_url)
+        async with custom_httpx_client(timeout=httpx.Timeout(None)) as client:
+            headers = await _initialize_streamable_http(client, f"{base_url}/mcp")
+            call = types.CallToolRequest(
+                params=types.CallToolRequestParams(name="delay", arguments={})
+            )
+            request_task = asyncio.create_task(
+                client.post(
+                    f"{base_url}/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        **call.model_dump(by_alias=True, mode="json", exclude_none=True),
+                    },
+                    headers=headers,
+                )
+            )
+            await _wait_for_file(busy_file)
+            await _send_sigterm_and_wait(process)
+    finally:
+        # Inspect/terminate the test-owned child before waiting for stdout.
+        # A real orphan can inherit the pipe and keep communicate() pending.
+        if child_pid_file.exists():
+            child_pid = int(child_pid_file.read_text())
+            for _ in range(20):
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                orphaned = True
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
+        if process.returncode is None:
+            process.kill()
+        await asyncio.wait_for(process.wait(), timeout=5)
+        if request_task is not None:
+            request_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await request_task
+        await asyncio.wait_for(process.communicate(), timeout=5)
+    assert not orphaned, "SIGTERM left an unresponsive stdio backend running"
+    assert process.returncode == -signal.SIGTERM
+
+
+async def test_deferred_sigterm_server_defers_only_sigterm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_attach_deferred_sigterm removes SIGTERM from Uvicorn's captured signals."""
+
+    @contextlib.contextmanager
+    def fake_super_capture(self: uvicorn.Server) -> Iterator[None]:
+        self._captured_signals = [signal.SIGINT, signal.SIGTERM]
+        yield
+
+    monkeypatch.setattr(uvicorn.Server, "capture_signals", fake_super_capture)
+    server = uvicorn.Server(uvicorn.Config(app=lambda *_args: None))
+    state = _attach_deferred_sigterm(server)
+    with server.capture_signals():
+        assert state["pending"] is False
+
+    assert state["pending"] is True
+    assert server._captured_signals == [signal.SIGINT]  # noqa: SLF001
+
+
+async def test_deferred_sigterm_raised_even_when_stack_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing stdio cleanup callback must not suppress deferred SIGTERM."""
+    events: list[str] = []
+
+    class FakeServer:
+        def __init__(self, _config: object) -> None:
+            self._captured_signals: list[int] = []
+
+        @contextlib.contextmanager
+        def capture_signals(self) -> Iterator[None]:
+            self._captured_signals = [signal.SIGTERM]
+            yield
+
+        async def serve(self) -> None:
+            events.append("serve")
+            with self.capture_signals():
+                pass
+
+    raised_signals: list[int] = []
+
+    async def fake_prepare(
+        stack: contextlib.AsyncExitStack,
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[BaseRoute]:
+        async def _fail_cleanup() -> None:
+            events.append("cleanup")
+            raise RuntimeError("cleanup boom")
+
+        stack.push_async_callback(_fail_cleanup)
+        return []
+
+    monkeypatch.setattr("mcp_proxy.mcp_server._prepare_stdio_server_routes", fake_prepare)
+    monkeypatch.setattr("mcp_proxy.mcp_server.uvicorn.Server", FakeServer)
+    monkeypatch.setattr(
+        "mcp_proxy.mcp_server.signal.raise_signal",
+        lambda sig: (events.append("raise_signal"), raised_signals.append(sig)),
+    )
+
+    settings = MCPServerSettings(bind_host="127.0.0.1", port=0)
+    params = StdioServerParameters(command="python", args=["-c", "pass"])
+    with pytest.raises(RuntimeError, match="cleanup boom"):
+        await _serve_mcp_server(
+            settings,
+            params,
+            {},
+            TransportSecuritySettings(),
+            _StdioExitWatch(),
+        )
+
+    assert events == ["serve", "cleanup", "raise_signal"]
+    assert raised_signals == [signal.SIGTERM]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is not available on Windows")
