@@ -1468,9 +1468,11 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
             },
         )
         failed_operation = await wait_response(4)
-        failed_result = failed_operation.get("result")
-        assert isinstance(failed_result, dict)
-        assert failed_result.get("isError") is True, failed_operation
+        assert "result" not in failed_operation
+        assert failed_operation.get("error") == {
+            "code": 32600,
+            "message": "Session terminated",
+        }
 
         await send(
             {

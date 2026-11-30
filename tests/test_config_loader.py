@@ -94,6 +94,16 @@ def test_load_config_with_not_enabled_server(
     assert "not_enabled_server" not in loaded_params
 
 
+@pytest.mark.parametrize("servers", [None, [], "server", 42, True])
+def test_mcp_servers_must_be_an_object(
+    create_temp_config_file: Callable[[dict[str, t.Any]], str], servers: object
+) -> None:
+    """Reject a non-object server collection as an invalid configuration."""
+    path = create_temp_config_file({"mcpServers": servers})
+    with pytest.raises(ValueError, match="'mcpServers' must be an object"):
+        load_named_server_configs_from_file(path, {})
+
+
 def test_file_not_found() -> None:
     """Test handling of non-existent configuration files."""
     with pytest.raises(FileNotFoundError):
@@ -292,6 +302,56 @@ def test_server_entry_invalid_env_type(
         "of string values). Skipping.",
         "server_invalid_env",
     )
+
+
+@patch("mcp_proxy.config_loader.logger")
+@pytest.mark.parametrize(
+    "server_config",
+    [
+        {"args": ["hello"]},
+        {"command": "echo", "args": "not a list"},
+        {"command": "echo", "args": [], "env": {"A": 1}},
+    ],
+    ids=["missing-command", "invalid-args", "invalid-env"],
+)
+def test_server_entry_empty_name_skipped(
+    mock_logger: Mock,
+    create_temp_config_file: Callable[[dict[str, t.Any]], str],
+    server_config: dict[str, t.Any],
+) -> None:
+    """Test handling of a server entry with an empty name.
+
+    An empty key (``"mcpServers": {"": {...}}``) must be skipped with a
+    warning, like a malformed env or a missing command, instead of
+    producing a broken ``/servers/`` route. Healthy entries must still load.
+    """
+    config_content = {
+        "mcpServers": {
+            "": server_config,
+            "server_good": {"command": "echo", "args": ["hi"]},
+        },
+    }
+    tmp_config_path = create_temp_config_file(config_content)
+    loaded_params = load_named_server_configs_from_file(tmp_config_path, {})
+    assert "" not in loaded_params
+    assert "server_good" in loaded_params
+    mock_logger.warning.assert_called_once_with(
+        "Skipping named server entry with an empty name in config.",
+    )
+
+
+def test_only_empty_name_entry_loads_nothing(
+    create_temp_config_file: Callable[[dict[str, t.Any]], str],
+) -> None:
+    """Test that a config with only an empty-named entry loads no servers.
+
+    Otherwise the loader would return a bogus entry and the caller's
+    "no stdio servers configured" guard would be bypassed.
+    """
+    config_content = {"mcpServers": {"": {"command": "echo", "args": ["hello"]}}}
+    tmp_config_path = create_temp_config_file(config_content)
+    loaded_params = load_named_server_configs_from_file(tmp_config_path, {})
+    assert len(loaded_params) == 0
 
 
 def test_empty_mcpservers_dict(create_temp_config_file: Callable[[dict[str, t.Any]], str]) -> None:
