@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import typing as t
 from http import HTTPStatus
 from unittest.mock import Mock, patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, BasicAuth, DigestAuth
+from httpx_auth import OAuth2ClientCredentials
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 
 from mcp_proxy import __main__ as cli
-from mcp_proxy.__main__ import _create_mcp_settings, _normalize_verify_ssl, _setup_argument_parser
+from mcp_proxy.__main__ import (
+    _create_mcp_settings,
+    _handle_sse_client_mode,
+    _normalize_verify_ssl,
+    _setup_argument_parser,
+)
 from mcp_proxy.httpx_client import custom_httpx_client
 from mcp_proxy.mcp_server import DEFAULT_EXPOSE_HEADERS
 
@@ -253,6 +260,31 @@ def test_pass_environment_filters_only_inbound_auth_and_preserves_explicit_overl
     assert _CONFIG_CHILD_ENV_VALUE not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected_port", "expected_host"),
+    [
+        ([], 0, "127.0.0.1"),
+        (["--port", "8080"], 8080, "127.0.0.1"),
+        (["--host", "0.0.0.0"], 0, "0.0.0.0"),  # noqa: S104
+        (["--sse-port", "8081"], 8081, "127.0.0.1"),
+        (["--sse-host", "0.0.0.0"], 0, "0.0.0.0"),  # noqa: S104
+        (["--port", "8080", "--sse-port", "8081"], 8080, "127.0.0.1"),
+        (["--host", "192.168.1.5", "--sse-host", "0.0.0.0"], 0, "192.168.1.5"),  # noqa: S104
+    ],
+)
+def test_deprecated_sse_port_and_host_still_configure_the_listener(
+    parser: ArgumentParser,
+    flags: list[str],
+    expected_port: int,
+    expected_host: str,
+) -> None:
+    """Deprecated --sse-port/--sse-host aliases bind the server when --port/--host are absent."""
+    args = parser.parse_args([*flags, "uvx", "mcp-server-fetch"])
+    settings = _create_mcp_settings(args)
+    assert settings.port == expected_port
+    assert settings.bind_host == expected_host
+
+
 def test_allowed_host_argument_accumulates_trusted_authorities(parser: ArgumentParser) -> None:
     """Repeated --allowed-host flags are preserved for server settings."""
     args = parser.parse_args(
@@ -301,3 +333,133 @@ def test_initialization_timeout_settings(parser: ArgumentParser, value: str | No
     assert _create_mcp_settings(args).initialization_timeout == (
         None if value is None else float(value)
     )
+
+
+@pytest.mark.parametrize(
+    "oauth_flags",
+    [
+        ["--client-id", "client-id-value"],
+        ["--client-secret", "client-secret-value"],
+        ["--token-url", "https://tokens.example/oauth"],
+        ["--client-id", "client-id-value", "--token-url", "https://tokens.example/oauth"],
+        ["--client-id", "client-id-value", "--client-secret", "client-secret-value"],
+        ["--client-secret", "client-secret-value", "--token-url", "https://tokens.example/oauth"],
+        ["--client-id", ""],
+        ["--client-secret", ""],
+        ["--token-url", ""],
+        ["--client-id", "", "--client-secret", "", "--token-url", ""],
+        [
+            "--client-id",
+            "",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "https://tokens.example/oauth",
+        ],
+        [
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "",
+            "--token-url",
+            "https://tokens.example/oauth",
+        ],
+        [
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "",
+        ],
+        ["--client-id", "", "--client-secret", "", "--token-url", "https://tokens.example/oauth"],
+        ["--client-id", "", "--client-secret", "client-secret-value", "--token-url", ""],
+        ["--client-id", "client-id-value", "--client-secret", "", "--token-url", ""],
+    ],
+)
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_partial_oauth2_flags_exit_without_connecting(
+    parser: ArgumentParser,
+    oauth_flags: list[str],
+    transport: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A partial OAuth2 trio must fail fast instead of connecting without auth."""
+
+    async def must_not_connect(*_args: t.Any, **_kwargs: t.Any) -> None:  # noqa: ANN401
+        pytest.fail("partial OAuth2 flags must not start a client connection")
+
+    args = parser.parse_args(["--transport", transport, *oauth_flags, "https://example.com/mcp"])
+    monkeypatch.setattr(cli, "run_sse_client", must_not_connect)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", must_not_connect)
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert exc_info.value.code == 1
+    assert "OAuth2 client credentials require all" in caplog.text
+    assert "client-id-value" not in caplog.text
+    assert "client-secret-value" not in caplog.text
+    assert "https://tokens.example/oauth" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("auth_flags", "expected_auth"),
+    [
+        ([], None),
+        (["--username", "user", "--password", "password"], BasicAuth),
+        (["--username", "user", "--password", "password", "--digest"], DigestAuth),
+        (
+            [
+                "--client-id",
+                "client-id-value",
+                "--client-secret",
+                "client-secret-value",
+                "--token-url",
+                "https://tokens.example/oauth",
+            ],
+            OAuth2ClientCredentials,
+        ),
+    ],
+)
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_client_auth_modes_dispatch_without_connecting(
+    parser: ArgumentParser,
+    auth_flags: list[str],
+    expected_auth: type | None,
+    transport: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Supported auth modes retain their auth object and transport dispatch."""
+    args = parser.parse_args(["--transport", transport, *auth_flags, "https://example.com/mcp"])
+    captured: dict[str, t.Any] = {}
+
+    async def capture_run(
+        _url: str,
+        _headers: t.Any = None,  # noqa: ANN401
+        auth: t.Any = None,  # noqa: ANN401
+        **_kwargs: t.Any,  # noqa: ANN401
+    ) -> None:
+        captured["auth"] = auth
+
+    async def must_not_connect(*_args: t.Any, **_kwargs: t.Any) -> None:  # noqa: ANN401
+        pytest.fail("the other transport must not start a client connection")
+
+    monkeypatch.setattr(
+        cli,
+        "run_sse_client",
+        capture_run if transport == "sse" else must_not_connect,
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_streamablehttp_client",
+        capture_run if transport == "streamablehttp" else must_not_connect,
+    )
+    _handle_sse_client_mode(args, logging.getLogger(__name__))
+    if expected_auth is None:
+        assert captured["auth"] is None
+    else:
+        assert isinstance(captured["auth"], expected_auth)
