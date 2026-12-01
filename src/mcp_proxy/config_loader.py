@@ -55,18 +55,18 @@ def _validated_entry(
         A ``(command, args, env)`` tuple with narrowed types when the
         entry is valid, or None when it was skipped.
     """
-    if not name:
-        logger.warning("Skipping named server entry with an empty name in config.")
-        return None
-    if not is_valid_named_server_name(name):
-        logger.warning(
-            "Named server '%s' from config has an invalid name "
-            "(must be a single safe URL path segment). Skipping.",
-            name,
-        )
-        return None
-    if not command:
-        logger.warning("Named server '%s' from config is missing 'command'. Skipping.", name)
+    name_is_valid = is_valid_named_server_name(name)
+    if not name_is_valid or not command:
+        if not name:
+            logger.warning("Skipping named server entry with an empty name in config.")
+        elif not name_is_valid:
+            logger.warning(
+                "Named server '%s' from config has an invalid name "
+                "(must be a single safe URL path segment). Skipping.",
+                name,
+            )
+        else:
+            logger.warning("Named server '%s' from config is missing 'command'. Skipping.", name)
         return None
     if not isinstance(command, str):
         logger.warning(

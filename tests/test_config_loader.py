@@ -425,16 +425,22 @@ def test_load_utf8_config(tmp_path: Path, bom: bytes) -> None:
         "bad\x01name",
     ],
 )
+@pytest.mark.parametrize(
+    "server_config",
+    [{"command": "echo", "args": ["bad"]}, {"args": ["bad"]}],
+    ids=["valid-command", "missing-command"],
+)
 @patch("mcp_proxy.config_loader.logger")
 def test_server_entry_invalid_path_segment_name_skipped(
     mock_logger: Mock,
     create_temp_config_file: Callable[[dict[str, t.Any]], str],
     invalid_name: str,
+    server_config: dict[str, t.Any],
 ) -> None:
     """Reject names that could inject Starlette route templates or alter URL paths."""
     config_content = {
         "mcpServers": {
-            invalid_name: {"command": "echo", "args": ["bad"]},
+            invalid_name: server_config,
             "server_good": {"command": "echo", "args": ["hi"]},
         },
     }
@@ -447,3 +453,19 @@ def test_server_entry_invalid_path_segment_name_skipped(
         "(must be a single safe URL path segment). Skipping.",
         invalid_name,
     )
+
+
+@pytest.mark.parametrize("valid_name", ["server.v1", "server-good", "server_good", "café"])
+def test_server_entry_accepts_safe_path_segment_names(
+    create_temp_config_file: Callable[[dict[str, t.Any]], str],
+    valid_name: str,
+) -> None:
+    """Keep ordinary dotted, dashed, underscored, and Unicode names valid."""
+    config_content = {"mcpServers": {valid_name: {"command": "echo", "args": ["ok"]}}}
+    tmp_config_path = create_temp_config_file(config_content)
+
+    loaded_params = load_named_server_configs_from_file(tmp_config_path, {})
+
+    assert set(loaded_params) == {valid_name}
+    assert loaded_params[valid_name].command == "echo"
+    assert loaded_params[valid_name].args == ["ok"]

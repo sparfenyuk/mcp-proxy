@@ -486,3 +486,17 @@ def test_cli_named_server_skips_empty_and_invalid_names(
     assert configured["valid-server"].command == "echo"
     assert configured["valid-server"].args == ["ok"]
     assert "Skipping named server CLI argument" in caplog.text
+
+
+@pytest.mark.parametrize("valid_name", ["server.v1", "server-good", "server_good", "café"])
+def test_cli_named_server_accepts_safe_path_segment_names(valid_name: str) -> None:
+    """Keep ordinary dotted, dashed, underscored, and Unicode names valid."""
+    configured = cli._configure_named_servers_from_cli(  # noqa: SLF001
+        [(valid_name, "echo ok")],
+        {},
+        logging.getLogger(__name__),
+    )
+
+    assert set(configured) == {valid_name}
+    assert configured[valid_name].command == "echo"
+    assert configured[valid_name].args == ["ok"]

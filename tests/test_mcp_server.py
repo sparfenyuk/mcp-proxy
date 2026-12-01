@@ -1829,6 +1829,45 @@ async def test_named_stdio_startup_failure_keeps_healthy_siblings_serving(  # no
 @pytest.mark.skipif(
     sys.platform == "win32", reason="PID liveness checks are unavailable on Windows"
 )
+async def test_named_route_template_name_cannot_capture_healthy_server(tmp_path: Path) -> None:
+    """A rejected Starlette path template cannot capture a healthy named route."""
+    template_pid = tmp_path / "template-pid"
+    template_stopped = tmp_path / "template-stopped"
+    healthy_pid = tmp_path / "healthy-pid"
+    healthy_stopped = tmp_path / "healthy-stopped"
+    template_script = tmp_path / "template.py"
+    healthy_script = tmp_path / "healthy.py"
+    template_script.write_text(
+        _issue198_stdio_server_script("template", template_pid, template_stopped),
+    )
+    healthy_script.write_text(
+        _issue198_stdio_server_script("healthy", healthy_pid, healthy_stopped),
+    )
+    process = await _start_named_stdio_proxy(
+        [
+            ("{x:path}", shlex.join([sys.executable, str(template_script)])),
+            ("healthy", shlex.join([sys.executable, str(healthy_script)])),
+        ],
+    )
+    try:
+        base_url, _ = await _wait_for_proxy_url(process)
+        await _wait_for_proxy_ready(base_url, "/servers/healthy/healthz")
+        await _exercise_backend(base_url, "/servers/healthy", "issue198-healthy")
+
+        async with custom_httpx_client(timeout=httpx.Timeout(8)) as client:
+            response = await client.get(f"{base_url}/servers/template/healthz")
+        assert response.status_code == httpx.codes.NOT_FOUND
+        assert not template_pid.exists()
+    finally:
+        await _stop_stdio_proxy(process)
+
+    await _wait_for_file(healthy_stopped)
+    _assert_pid_reaped(healthy_pid)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="PID liveness checks are unavailable on Windows"
+)
 async def test_named_default_collision_preserves_root_backend_identity(tmp_path: Path) -> None:
     """A named default failure cannot mask the positional backend's active exit."""
     root_pid = tmp_path / "root-pid"
