@@ -17,6 +17,7 @@ from mcp.client.session import ClientSession
 from mcp.client.sse import request_within_origin, sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import Server
+from mcp.shared._httpx_utils import create_mcp_http_client
 
 from mcp_proxy.__main__ import _setup_logging
 from mcp_proxy.httpx_client import custom_httpx_client
@@ -52,6 +53,23 @@ async def test_custom_httpx_client_selects_class_and_keeps_shared_options() -> N
     assert supplied["verify"] is False
     assert supplied["follow_redirects"] is False
     assert set(supplied["event_hooks"]) == {"request", "response"}
+
+
+@pytest.mark.asyncio
+async def test_custom_httpx_client_default_timeout_matches_sdk() -> None:
+    """Without an explicit timeout the factory keeps the SDK's long SSE read window.
+
+    The SDK's create_mcp_http_client defaults to 30s for connect/write/pool
+    and 300s for reads, because a server may hold a response stream open.
+    A plain 30s default would kill an idle SSE stream after 30s of silence.
+    """
+    async with custom_httpx_client() as proxy_client:
+        proxy_timeout = proxy_client.timeout
+    async with create_mcp_http_client() as sdk_client:
+        sdk_timeout = sdk_client.timeout
+
+    assert proxy_timeout == sdk_timeout
+    assert proxy_timeout == httpx.Timeout(30.0, read=300.0)
 
 
 @pytest.mark.asyncio
