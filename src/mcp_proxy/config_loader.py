@@ -11,6 +11,28 @@ from mcp.client.stdio import StdioServerParameters
 
 logger = logging.getLogger(__name__)
 
+_INVALID_NAME_CHARS: frozenset[str] = frozenset("/\\?#%{}")
+_CONTROL_CHAR_START: int = 32
+_DELETE_CHAR: int = 127
+
+
+def is_valid_named_server_name(name: str) -> bool:
+    r"""Return whether ``name`` is safe to mount under ``/servers/<name>``.
+
+    Rejects empty names, dot-segments (``.`` and ``..``), whitespace, ASCII
+    control characters, URL delimiters (``/``, ``\``, ``?``, ``#``, ``%``),
+    and Starlette route-template braces (``{`` and ``}``).
+    """
+    if not name or name in {".", ".."}:
+        return False
+    return not any(
+        char in _INVALID_NAME_CHARS
+        or char.isspace()
+        or ord(char) < _CONTROL_CHAR_START
+        or ord(char) == _DELETE_CHAR
+        for char in name
+    )
+
 
 def _validated_entry(
     name: str, command: object, command_args: object, env: object
@@ -33,11 +55,18 @@ def _validated_entry(
         A ``(command, args, env)`` tuple with narrowed types when the
         entry is valid, or None when it was skipped.
     """
-    if not name or not command:
-        if not name:
-            logger.warning("Skipping named server entry with an empty name in config.")
-        else:
-            logger.warning("Named server '%s' from config is missing 'command'. Skipping.", name)
+    if not name:
+        logger.warning("Skipping named server entry with an empty name in config.")
+        return None
+    if not is_valid_named_server_name(name):
+        logger.warning(
+            "Named server '%s' from config has an invalid name "
+            "(must be a single safe URL path segment). Skipping.",
+            name,
+        )
+        return None
+    if not command:
+        logger.warning("Named server '%s' from config is missing 'command'. Skipping.", name)
         return None
     if not isinstance(command, str):
         logger.warning(

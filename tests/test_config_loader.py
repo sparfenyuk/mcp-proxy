@@ -406,3 +406,44 @@ def test_load_utf8_config(tmp_path: Path, bom: bytes) -> None:
 
     assert loaded_params["server1"].args == ["café"]
     assert loaded_params["server1"].env == {"GREETING": "안녕"}
+
+
+@pytest.mark.parametrize(
+    "invalid_name",
+    [
+        " ",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "{x:path}",
+        "{id}",
+        "bad?q=1",
+        "bad#frag",
+        "bad%2fname",
+        "bad name",
+        "bad\x01name",
+    ],
+)
+@patch("mcp_proxy.config_loader.logger")
+def test_server_entry_invalid_path_segment_name_skipped(
+    mock_logger: Mock,
+    create_temp_config_file: Callable[[dict[str, t.Any]], str],
+    invalid_name: str,
+) -> None:
+    """Reject names that could inject Starlette route templates or alter URL paths."""
+    config_content = {
+        "mcpServers": {
+            invalid_name: {"command": "echo", "args": ["bad"]},
+            "server_good": {"command": "echo", "args": ["hi"]},
+        },
+    }
+    tmp_config_path = create_temp_config_file(config_content)
+    loaded_params = load_named_server_configs_from_file(tmp_config_path, {})
+    assert invalid_name not in loaded_params
+    assert "server_good" in loaded_params
+    mock_logger.warning.assert_called_with(
+        "Named server '%s' from config has an invalid name "
+        "(must be a single safe URL path segment). Skipping.",
+        invalid_name,
+    )

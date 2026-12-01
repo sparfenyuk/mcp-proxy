@@ -463,3 +463,26 @@ def test_client_auth_modes_dispatch_without_connecting(
         assert captured["auth"] is None
     else:
         assert isinstance(captured["auth"], expected_auth)
+
+
+@pytest.mark.parametrize(
+    "invalid_name",
+    ["", " ", ".", "..", "a/b", "{x:path}", "bad?q=1", "bad#frag", "bad name"],
+)
+def test_cli_named_server_skips_empty_and_invalid_names(
+    invalid_name: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CLI --named-server skips empty and unsafe path-segment names while keeping valid ones."""
+    with caplog.at_level(logging.WARNING):
+        configured = cli._configure_named_servers_from_cli(  # noqa: SLF001
+            [(invalid_name, "echo bad"), ("valid-server", "echo ok")],
+            {},
+            logging.getLogger(__name__),
+        )
+
+    assert invalid_name not in configured
+    assert "valid-server" in configured
+    assert configured["valid-server"].command == "echo"
+    assert configured["valid-server"].args == ["ok"]
+    assert "Skipping named server CLI argument" in caplog.text
