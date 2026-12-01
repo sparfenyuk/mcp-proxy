@@ -904,8 +904,11 @@ async def test_external_cancellation_during_exit_completes_bounded_delete() -> N
     assert upstream.owner_entries == upstream.owner_exits
 
 
-async def test_finished_transport_owner_rejects_later_operation() -> None:
-    """A finished owner with a retained session cannot admit another call."""
+@pytest.mark.parametrize("stateful", [False, True])
+async def test_finished_transport_owner_recovery_respects_stateful_operations(
+    *, stateful: bool
+) -> None:
+    """Only stateless later operations may recover a terminated upstream owner."""
     crash_transport = anyio.Event()
 
     async def trigger_failure(*_args: object, **_kwargs: object) -> str:
@@ -925,10 +928,13 @@ async def test_finished_transport_owner_rejects_later_operation() -> None:
                 await crash_transport.wait()
                 raise RuntimeError("controlled transport owner failure")
 
-            transport_tasks.start_soon(fail_transport)
+            if upstream.connects == ONE_CONNECT:
+                transport_tasks.start_soon(fail_transport)
             yield session
 
     async with open_wrapper(connect) as wrapper:
+        if stateful:
+            assert await wrapper.set_logging_level("WARNING") == OK
         assert await wrapper.list_tools() == OK
         connection = wrapper._connection  # noqa: SLF001 - observe a real finished owner
         assert connection is not None
@@ -936,11 +942,21 @@ async def test_finished_transport_owner_rejects_later_operation() -> None:
         assert connection.session is not None
         assert not connection.observer.lost.is_set()
 
-        with pytest.raises(RuntimeError, match=r"^Upstream session is not connected$"):
-            await wrapper.list_tools()
-        assert [name for name, _, _ in upstream.sessions[0].calls] == ["list_tools"]
+        if stateful:
+            with pytest.raises(RuntimeError, match="session state was lost"):
+                await wrapper.list_tools()
+            assert upstream.connects == ONE_CONNECT
+            assert [name for name, _, _ in upstream.sessions[0].calls] == [
+                "set_logging_level",
+                "list_tools",
+            ]
+        else:
+            assert await wrapper.list_tools() == OK
+            assert upstream.connects == TWO_CONNECTS
+            assert [name for name, _, _ in upstream.sessions[0].calls] == ["list_tools"]
+            assert [name for name, _, _ in upstream.sessions[1].calls] == ["list_tools"]
 
-    assert upstream.connects == upstream.exits == ONE_CONNECT
+    assert upstream.connects == upstream.exits == (ONE_CONNECT if stateful else TWO_CONNECTS)
     assert upstream.owner_entries == upstream.owner_exits
 
 
