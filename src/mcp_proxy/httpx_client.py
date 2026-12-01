@@ -36,9 +36,12 @@ def custom_httpx_client(
     Returns:
         Configured httpx.AsyncClient instance with MCP defaults and logging.
     """
-    # Set MCP defaults (copied from original implementation)
+    # Set MCP defaults (copied from original implementation). The read
+    # timeout stays long (300s, like the SDK's MCP_DEFAULT_SSE_READ_TIMEOUT)
+    # because a server may hold a response stream open; a plain 30s default
+    # would kill an idle SSE stream after 30s of silence.
     kwargs: dict[str, Any] = {
-        "timeout": timeout if timeout is not None else httpx.Timeout(30.0),
+        "timeout": timeout if timeout is not None else httpx.Timeout(30.0, read=300.0),
         "headers": headers,
         "auth": auth,
     }
