@@ -22,7 +22,7 @@ from httpx import Auth, BasicAuth, DigestAuth
 from httpx_auth import OAuth2ClientCredentials
 from mcp.client.stdio import StdioServerParameters
 
-from .config_loader import load_named_server_configs_from_file
+from .config_loader import is_valid_named_server_name, load_named_server_configs_from_file
 from .mcp_server import DEFAULT_EXPOSE_HEADERS, MCPServerSettings, run_mcp_server
 from .sse_client import run_sse_client
 from .streamablehttp_client import run_streamablehttp_client
@@ -479,6 +479,16 @@ def _configure_named_servers_from_cli(
     named_stdio_params: dict[str, StdioServerParameters] = {}
 
     for name, command_string in named_server_definitions:
+        if not name:
+            logger.warning("Skipping named server CLI argument with an empty name.")
+            continue
+        if not is_valid_named_server_name(name):
+            logger.warning(
+                "Skipping named server CLI argument '%s' with an invalid name "
+                "(must be a single safe URL path segment).",
+                name,
+            )
+            continue
         try:
             command_parts = shlex.split(command_string)
             if not command_parts:  # Handle empty command_string
