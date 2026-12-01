@@ -4,6 +4,7 @@ import contextlib
 import hmac
 import logging
 import math
+import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -502,25 +503,36 @@ class _StdioExitWatch:
         self, params: StdioServerParameters, identity: str | None
     ) -> AsyncIterator[tuple[Any, Any]]:
         """Like stdio_client, but notice when the server's stdout closes."""
-        async with stdio_client(params) as (read_stream, write_stream):
-            send, receive = anyio.create_memory_object_stream[Any](0)
+        cancellation: BaseException | None = None
+        with anyio.CancelScope() as cleanup_scope:
+            async with stdio_client(params) as (read_stream, write_stream):
+                send, receive = anyio.create_memory_object_stream[Any](0)
 
-            async def forward() -> None:
-                async with send:
-                    try:
-                        async for message in read_stream:
-                            await send.send(message)
-                    except anyio.BrokenResourceError:
-                        return  # the session stopped reading: we are shutting down
-                self._on_exit(identity)
+                async def forward() -> None:
+                    async with send:
+                        try:
+                            async for message in read_stream:
+                                await send.send(message)
+                        except anyio.BrokenResourceError:
+                            return  # the session stopped reading: we are shutting down
+                    self._on_exit(identity)
 
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(forward)
                 try:
-                    yield receive, write_stream
-                finally:
-                    self.closing.add(identity)
-                    tg.cancel_scope.cancel()
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(forward)
+                        try:
+                            yield receive, write_stream
+                        finally:
+                            self.closing.add(identity)
+                            tg.cancel_scope.cancel()
+                except anyio.get_cancelled_exc_class() as exc:
+                    if os.name != "posix":
+                        raise
+                    cancellation = exc
+                    cleanup_scope.shield = True
+
+        if cancellation is not None:
+            raise cancellation
 
     def _on_exit(self, identity: str | None) -> None:
         if identity in self.closing or (

@@ -13,6 +13,7 @@ import socket
 import sys
 import typing as t
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import anyio
@@ -314,6 +315,19 @@ def _assert_pid_reaped(pid_file: Path) -> None:
             os.kill(int(pid_file.read_text()), 0)
 
 
+async def _wait_for_pid_reaped(pid_file: Path) -> None:
+    pid = int(await asyncio.to_thread(pid_file.read_text))
+    deadline = asyncio.get_running_loop().time() + 2
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.02)
+    message = f"child PID {pid} was not reaped"
+    raise AssertionError(message)
+
+
 def _issue198_stdio_server_script(  # noqa: PLR0913
     name: str,
     pid_file: Path,
@@ -323,15 +337,17 @@ def _issue198_stdio_server_script(  # noqa: PLR0913
     initialize_received: Path | None = None,
     checked_pid_file: Path | None = None,
     pid_check_result: Path | None = None,
+    eof_delay: float = 0,
 ) -> str:
     """Build a small real stdio child for named-startup integration tests."""
     initialize_received_path = str(initialize_received) if initialize_received else None
     checked_pid_path = str(checked_pid_file) if checked_pid_file else None
     pid_check_result_path = str(pid_check_result) if pid_check_result else None
     return f"""
-import json, os, pathlib, sys
+import json, os, pathlib, sys, time
 name = {name!r}
 mode = {mode!r}
+eof_delay = {eof_delay!r}
 pid_file = pathlib.Path({str(pid_file)!r})
 stopped_file = pathlib.Path({str(stopped_file)!r})
 pid_file.write_text(str(os.getpid()))
@@ -381,7 +397,29 @@ try:
         if "id" in request:
             print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
 finally:
+    if eof_delay:
+        time.sleep(eof_delay)
     stopped_file.touch()
+"""
+
+
+def _uncooperative_stdio_server_script(
+    pid_file: Path,
+    ready_file: Path,
+    sigterm_file: Path,
+) -> str:
+    """Build a child that ignores stdin EOF and records, but ignores, SIGTERM."""
+    return f"""
+import os, pathlib, signal, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))
+ready = pathlib.Path({str(ready_file)!r})
+sigterm_seen = pathlib.Path({str(sigterm_file)!r})
+def on_sigterm(_signum, _frame):
+    sigterm_seen.touch()
+signal.signal(signal.SIGTERM, on_sigterm)
+ready.touch()
+while True:
+    time.sleep(1)
 """
 
 
@@ -2047,24 +2085,36 @@ async def test_named_startup_does_not_skip_unsupported_or_cleanup_errors(
 @pytest.mark.skipif(
     sys.platform == "win32", reason="SIGTERM and PID checks are unavailable on Windows"
 )
-async def test_active_named_server_exit_during_later_startup_aborts_proxy(tmp_path: Path) -> None:
+@pytest.mark.parametrize("eof_delay", [0, 0.25])
+async def test_active_named_server_exit_during_later_startup_aborts_proxy(
+    tmp_path: Path,
+    *,
+    eof_delay: float,
+) -> None:
     """An already active backend dying during another initialization remains fatal."""
     good_pid = tmp_path / "good-pid"
-    good_stopped = tmp_path / "good-stopped"
     good_initialized = tmp_path / "good-initialized"
     pending_pid = tmp_path / "pending-pid"
     pending_stopped = tmp_path / "pending-stopped"
     pending_initialized = tmp_path / "pending-initialize-received"
 
-    def command(name: str, *, mode: str, pid: Path, stopped: Path, initialized: Path) -> str:
+    def command(
+        name: str,
+        *,
+        mode: str,
+        pid: Path,
+        initialized: Path,
+        eof_delay: float = 0,
+    ) -> str:
         script = tmp_path / f"{name}.py"
         script.write_text(
             _issue198_stdio_server_script(
                 name,
                 pid,
-                stopped,
+                tmp_path / f"{name}-stopped",
                 mode=mode,
                 initialize_received=initialized,
+                eof_delay=eof_delay,
             ),
         )
         return shlex.join([sys.executable, str(script)])
@@ -2077,7 +2127,6 @@ async def test_active_named_server_exit_during_later_startup_aborts_proxy(tmp_pa
                     "good",
                     mode="healthy",
                     pid=good_pid,
-                    stopped=good_stopped,
                     initialized=good_initialized,
                 ),
             ),
@@ -2087,8 +2136,8 @@ async def test_active_named_server_exit_during_later_startup_aborts_proxy(tmp_pa
                     "pending",
                     mode="timeout",
                     pid=pending_pid,
-                    stopped=pending_stopped,
                     initialized=pending_initialized,
+                    eof_delay=eof_delay,
                 ),
             ),
         ],
@@ -2113,6 +2162,85 @@ async def test_active_named_server_exit_during_later_startup_aborts_proxy(tmp_pa
         await _wait_for_file(pending_stopped)
         _assert_pid_reaped(good_pid)
         _assert_pid_reaped(pending_pid)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX process-group escalation is unavailable on Windows"
+)
+async def test_active_exit_escalates_for_eof_and_sigterm_resistant_child(  # noqa: PLR0915
+    tmp_path: Path,
+) -> None:
+    """The proxy reaps a pending child that ignores EOF and the SIGTERM grace."""
+    good_pid = tmp_path / "good-pid"
+    good_stopped = tmp_path / "good-stopped"
+    good_initialized = tmp_path / "good-initialized"
+    pending_pid = tmp_path / "pending-pid"
+    pending_ready = tmp_path / "pending-ready"
+    pending_sigterm = tmp_path / "pending-sigterm"
+    good_script = tmp_path / "good.py"
+    good_script.write_text(
+        _issue198_stdio_server_script(
+            "good",
+            good_pid,
+            good_stopped,
+            initialize_received=good_initialized,
+        ),
+    )
+    pending_script = tmp_path / "pending.py"
+    pending_script.write_text(
+        _uncooperative_stdio_server_script(pending_pid, pending_ready, pending_sigterm),
+    )
+    process = await _start_named_stdio_proxy(
+        [
+            ("good", shlex.join([sys.executable, str(good_script)])),
+            ("pending", shlex.join([sys.executable, str(pending_script)])),
+        ],
+        initialization_timeout=10,
+    )
+    timed_out = False
+    pending_alive_after_proxy_exit = False
+    output = ""
+    try:
+        await _wait_for_file(good_initialized)
+        await _wait_for_file(pending_ready)
+        os.kill(int(good_pid.read_text()), signal.SIGTERM)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=8)
+        except TimeoutError:
+            timed_out = True
+            process.kill()
+            await process.wait()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        output_bytes, _ = await process.communicate()
+        output = output_bytes.decode(errors="replace")
+        if pending_pid.exists():
+            pending_child_pid = int(pending_pid.read_text())
+            try:
+                os.kill(pending_child_pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                pending_alive_after_proxy_exit = True
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pending_child_pid, signal.SIGKILL)
+                await _wait_for_pid_reaped(pending_pid)
+        if good_pid.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(good_pid.read_text()), signal.SIGKILL)
+            await _wait_for_pid_reaped(good_pid)
+
+    assert not timed_out, "independent proxy-process watchdog expired"
+    assert not pending_alive_after_proxy_exit
+    assert process.returncode == 1, output
+    assert pending_sigterm.exists(), "proxy never reached the SIGTERM escalation stage"
+    assert "Stdio server 'good' exited, shutting down" in output
+    assert "Skipping named server 'pending'" not in output
+    assert "Uvicorn running on" not in output
+    _assert_pid_reaped(good_pid)
+    _assert_pid_reaped(pending_pid)
 
 
 @pytest.mark.skipif(
@@ -2182,6 +2310,107 @@ def test_stdio_exit_watch_ignores_closed_children_and_cancels_startup() -> None:
     startup_cancel_scope.cancel.assert_called()
 
     assert stdio_exit.exited == {"active"}
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "nested_sdk_scope", "expected"),
+    [
+        ("posix", True, (True, False, True, True)),
+        ("nt", False, (False, False, True, True)),
+    ],
+)
+async def test_stdio_exit_watch_applies_platform_cancellation_cleanup_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_stdio_params: StdioServerParameters,
+    platform_name: str,
+    nested_sdk_scope: bool,
+    expected: tuple[bool, bool, bool, bool],
+) -> None:
+    """Parent cancellation preserves POSIX SDK cleanup and Windows responsiveness."""
+    cleanup_complete = asyncio.Event()
+    cancellation_seen = False
+    code_after_client = False
+
+    @contextlib.asynccontextmanager
+    async def nested_sdk_context(
+        _params: StdioServerParameters,
+    ) -> t.AsyncIterator[tuple[_OpenStdout, AsyncMock]]:
+        if nested_sdk_scope:
+            async with anyio.create_task_group():
+                try:
+                    yield _OpenStdout(), AsyncMock()
+                finally:
+                    await anyio.sleep(0.01)
+                    cleanup_complete.set()
+        else:
+            try:
+                yield _OpenStdout(), AsyncMock()
+            finally:
+                await anyio.sleep(0.01)
+                cleanup_complete.set()
+
+    monkeypatch.setattr(
+        "mcp_proxy.mcp_server.os",
+        SimpleNamespace(name=platform_name),
+    )
+    monkeypatch.setattr("mcp_proxy.mcp_server.stdio_client", nested_sdk_context)
+    stdio_exit = _StdioExitWatch()
+
+    with anyio.CancelScope() as parent_scope:
+        try:
+            async with stdio_exit.client(mock_stdio_params, "pending"):
+                asyncio.get_running_loop().call_soon(parent_scope.cancel)
+                await anyio.sleep_forever()
+            code_after_client = True
+        except anyio.get_cancelled_exc_class():
+            cancellation_seen = True
+            raise
+
+    assert (
+        cleanup_complete.is_set(),
+        code_after_client,
+        cancellation_seen,
+        parent_scope.cancelled_caught,
+    ) == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX SDK cleanup shielding contract")
+async def test_stdio_exit_watch_propagates_sdk_cleanup_error_after_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_stdio_params: StdioServerParameters,
+) -> None:
+    """An SDK cleanup failure takes precedence over a retained cancellation."""
+    cleanup_complete = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def failing_sdk_context(
+        _params: StdioServerParameters,
+    ) -> t.AsyncIterator[tuple[_OpenStdout, AsyncMock]]:
+        async with anyio.create_task_group():
+            try:
+                yield _OpenStdout(), AsyncMock()
+            finally:
+                await anyio.sleep(0.01)
+                cleanup_complete.set()
+                raise RuntimeError("SDK cleanup failed")
+
+    monkeypatch.setattr("mcp_proxy.mcp_server.stdio_client", failing_sdk_context)
+    stdio_exit = _StdioExitWatch()
+
+    async def cancel_client() -> None:
+        with anyio.CancelScope() as parent_scope:
+            async with stdio_exit.client(mock_stdio_params, "pending"):
+                asyncio.get_running_loop().call_soon(parent_scope.cancel)
+                await anyio.sleep_forever()
+
+    with pytest.raises(
+        Exception,
+        match=r"unhandled errors in a TaskGroup|SDK cleanup failed",
+    ) as exc_info:
+        await cancel_client()
+
+    assert "SDK cleanup failed" in repr(exc_info.value)
+    assert cleanup_complete.is_set()
 
 
 @pytest.mark.parametrize("named", [False, True])
