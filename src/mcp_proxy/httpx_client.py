@@ -69,10 +69,7 @@ def custom_httpx_client(
                 "enabled" if normalized_verify else "disabled",
             )
         else:
-            logger.debug(
-                "Configured httpx.AsyncClient using certificate bundle at %s.",
-                normalized_verify,
-            )
+            logger.debug("Configured httpx.AsyncClient with a custom certificate bundle.")
 
     # Add logging event hooks
     async def log_request(request: httpx.Request) -> None:
