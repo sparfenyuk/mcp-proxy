@@ -164,7 +164,7 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
             except Exception as e:  # noqa: BLE001
                 return types.ServerResult(
                     types.CallToolResult(
-                        content=[types.TextContent(type="text", text=str(e))],
+                        content=[types.TextContent(type="text", text=str(e) or type(e).__name__)],
                         isError=True,
                     ),
                 )
