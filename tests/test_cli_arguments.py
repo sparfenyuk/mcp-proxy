@@ -17,6 +17,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from mcp_proxy import __main__ as cli
 from mcp_proxy.__main__ import (
+    _configure_named_servers_from_cli,
     _create_mcp_settings,
     _handle_sse_client_mode,
     _normalize_verify_ssl,
@@ -488,6 +489,16 @@ def test_cli_named_server_skips_empty_and_invalid_names(
     assert "Skipping named server CLI argument" in caplog.text
 
 
+def test_duplicate_named_server_name_exits() -> None:
+    """A repeated --named-server NAME must fail fast instead of dropping a server."""
+    with pytest.raises(SystemExit):
+        _configure_named_servers_from_cli(
+            [("fetch", "python -c pass"), ("fetch", "python -c pass2")],
+            {},
+            logging.getLogger(__name__),
+        )
+
+
 @pytest.mark.parametrize("valid_name", ["server.v1", "server-good", "server_good", "café"])
 def test_cli_named_server_accepts_safe_path_segment_names(valid_name: str) -> None:
     """Keep ordinary dotted, dashed, underscored, and Unicode names valid."""
@@ -500,3 +511,15 @@ def test_cli_named_server_accepts_safe_path_segment_names(valid_name: str) -> No
     assert set(configured) == {valid_name}
     assert configured[valid_name].command == "echo"
     assert configured[valid_name].args == ["ok"]
+
+
+def test_distinct_named_server_names_are_all_configured() -> None:
+    """Different --named-server NAMEs each get their own server parameters."""
+    params = _configure_named_servers_from_cli(
+        [("fetch", "python -c pass"), ("other", "python -c pass2")],
+        {},
+        logging.getLogger(__name__),
+    )
+    assert set(params) == {"fetch", "other"}
+    assert params["fetch"].args == ["-c", "pass"]
+    assert params["other"].args == ["-c", "pass2"]
