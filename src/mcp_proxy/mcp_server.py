@@ -5,8 +5,9 @@ import hmac
 import logging
 import math
 import os
+import signal
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Final, Literal
@@ -685,6 +686,76 @@ def _server_status_key(identity: str | None, has_default_name_collision: bool) -
     return "default" if identity is None else identity
 
 
+def _attach_deferred_sigterm(server: uvicorn.Server) -> dict[str, bool]:
+    """Delay Uvicorn's SIGTERM re-raise until stdio backends have closed."""
+    state = {"pending": False}
+    orig_capture_signals = server.capture_signals
+
+    @contextlib.contextmanager
+    def _deferred_capture_signals() -> Generator[None, None, None]:
+        # Uvicorn normally re-raises SIGTERM after its own shutdown, while
+        # stdio_client contexts are still open in the caller's AsyncExitStack.
+        with orig_capture_signals():
+            try:
+                yield
+            finally:
+                captured = getattr(server, "_captured_signals", None)
+                if isinstance(captured, list) and signal.SIGTERM in captured:
+                    state["pending"] = True
+                    captured[:] = [sig for sig in captured if sig != signal.SIGTERM]
+
+    server.capture_signals = _deferred_capture_signals  # type: ignore[method-assign]
+    return state
+
+
+def _build_deferred_http_server(
+    mcp_settings: MCPServerSettings,
+    all_routes: list[BaseRoute],
+    combined_lifespan: Callable[[Starlette], contextlib.AbstractAsyncContextManager[None]],
+    security_settings: TransportSecuritySettings,
+) -> tuple[uvicorn.Server, dict[str, bool]]:
+    """Build the Starlette/Uvicorn server configured for deferred SIGTERM."""
+    middleware: list[Middleware] = []
+    if mcp_settings.allow_origins:
+        middleware.append(
+            Middleware(
+                CORSMiddleware,
+                allow_origins=mcp_settings.allow_origins,
+                allow_methods=["*"],
+                allow_headers=["*"],
+                expose_headers=mcp_settings.expose_headers,
+            ),
+        )
+    if mcp_settings.auth_bearer_token is not None:
+        middleware.append(
+            Middleware(_BearerAuthMiddleware, token=mcp_settings.auth_bearer_token),
+        )
+
+    starlette_app = Starlette(
+        debug=(mcp_settings.log_level == "DEBUG"),
+        routes=all_routes,
+        middleware=middleware,
+        lifespan=combined_lifespan,
+    )
+    starlette_app.router.redirect_slashes = False
+
+    server_app = _TransportSecurityAdapter(
+        starlette_app,
+        security_settings,
+        allow_any_origin=_allows_any_origin(mcp_settings),
+    )
+    config = uvicorn.Config(
+        server_app,
+        host=mcp_settings.bind_host,
+        port=mcp_settings.port,
+        log_level=mcp_settings.log_level.lower(),
+        access_log=False,
+        timeout_graceful_shutdown=5,
+    )
+    server = uvicorn.Server(config)
+    return server, _attach_deferred_sigterm(server)
+
+
 async def _serve_mcp_server(
     mcp_settings: MCPServerSettings,
     default_server_params: StdioServerParameters | None,
@@ -700,126 +771,99 @@ async def _serve_mcp_server(
     has_default_name_collision = (
         default_server_params is not None and "default" in named_server_params
     )
-    # Use AsyncExitStack to manage lifecycles of multiple components
-    async with contextlib.AsyncExitStack() as stack:
-        # Manage lifespans of all StreamableHTTPSessionManagers
-        @contextlib.asynccontextmanager
-        async def combined_lifespan(_app: Starlette) -> AsyncIterator[None]:
-            logger.info("Main application lifespan starting...")
-            # All http_session_managers' .run() are already entered into the stack
-            yield
-            logger.info("Main application lifespan shutting down...")
+    # Use AsyncExitStack to manage lifecycles of multiple components.
+    # SIGTERM must not be re-raised until these contexts have exited.
+    sigterm_state: dict[str, bool] | None = None
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            # Manage lifespans of all StreamableHTTPSessionManagers
+            @contextlib.asynccontextmanager
+            async def combined_lifespan(_app: Starlette) -> AsyncIterator[None]:
+                logger.info("Main application lifespan starting...")
+                # All http_session_managers' .run() are already entered into the stack
+                yield
+                logger.info("Main application lifespan shutting down...")
 
-        # Setup default server if configured
-        if default_server_params:
-            logger.info(
-                "Setting up default server: %s %s",
-                default_server_params.command,
-                " ".join(default_server_params.args),
-            )
-            instance_routes = await _prepare_stdio_server_routes(
-                stack,
-                stdio_exit,
-                default_server_params,
-                mcp_settings,
-                None,
-            )
-            all_routes.extend(instance_routes)
-            default_status_key = _server_status_key(None, has_default_name_collision)
-            _global_status["server_instances"][default_status_key] = "configured"
-
-        # Setup named servers
-        for name, params in named_server_params.items():
-            status_key = _server_status_key(name, has_default_name_collision)
-            logger.info(
-                "Setting up named server '%s': %s %s",
-                name,
-                params.command,
-                " ".join(params.args),
-            )
-            try:
-                instance_routes_named = await _prepare_named_stdio_server_routes(
+            # Setup default server if configured
+            if default_server_params:
+                logger.info(
+                    "Setting up default server: %s %s",
+                    default_server_params.command,
+                    " ".join(default_server_params.args),
+                )
+                instance_routes = await _prepare_stdio_server_routes(
                     stack,
                     stdio_exit,
-                    params,
+                    default_server_params,
                     mcp_settings,
-                    name,
+                    None,
                 )
-            except _StdioStartupFailureError as error:
-                _global_status["server_instances"][status_key] = "failed"
-                logger.warning("Skipping named server '%s' after %s", name, error.category)
-                continue
+                all_routes.extend(instance_routes)
+                default_status_key = _server_status_key(None, has_default_name_collision)
+                _global_status["server_instances"][default_status_key] = "configured"
 
-            # Mount these routes under /servers/<name>/
-            server_mount = Mount(f"/servers/{name}", routes=instance_routes_named)
-            all_routes.append(server_mount)
-            active_named_server_params[name] = params
-            _global_status["server_instances"][status_key] = "configured"
+            # Setup named servers
+            for name, params in named_server_params.items():
+                status_key = _server_status_key(name, has_default_name_collision)
+                logger.info(
+                    "Setting up named server '%s': %s %s",
+                    name,
+                    params.command,
+                    " ".join(params.args),
+                )
+                try:
+                    instance_routes_named = await _prepare_named_stdio_server_routes(
+                        stack,
+                        stdio_exit,
+                        params,
+                        mcp_settings,
+                        name,
+                    )
+                except _StdioStartupFailureError as error:
+                    _global_status["server_instances"][status_key] = "failed"
+                    logger.warning("Skipping named server '%s' after %s", name, error.category)
+                    continue
 
-        if not default_server_params and not named_server_params:
-            logger.error("No servers configured to run.")
+                # Mount these routes under /servers/<name>/
+                server_mount = Mount(f"/servers/{name}", routes=instance_routes_named)
+                all_routes.append(server_mount)
+                active_named_server_params[name] = params
+                _global_status["server_instances"][status_key] = "configured"
+
+            if not default_server_params and not named_server_params:
+                logger.error("No servers configured to run.")
+                return None
+            if not default_server_params and not active_named_server_params:
+                logger.error("No named servers could be started.")
+                sys.exit(1)
+
+            http_server, sigterm_state = _build_deferred_http_server(
+                mcp_settings,
+                all_routes,
+                combined_lifespan,
+                security_settings,
+            )
+            stdio_exit.attach(http_server)
+
+            _log_server_urls(mcp_settings, default_server_params, active_named_server_params)
+
+            logger.debug(
+                "Serving incoming MCP requests on %s:%s",
+                mcp_settings.bind_host,
+                mcp_settings.port,
+            )
+            try:
+                await http_server.serve()
+            except KeyboardInterrupt as exc:
+                # Uvicorn can re-raise SIGINT directly on Python 3.10. Let the task
+                # groups close before propagating it, so they do not wrap the interrupt.
+                return exc
+
             return None
-        if not default_server_params and not active_named_server_params:
-            logger.error("No named servers could be started.")
-            sys.exit(1)
-
-        middleware: list[Middleware] = []
-        if mcp_settings.allow_origins:
-            middleware.append(
-                Middleware(
-                    CORSMiddleware,
-                    allow_origins=mcp_settings.allow_origins,
-                    allow_methods=["*"],
-                    allow_headers=["*"],
-                    expose_headers=mcp_settings.expose_headers,
-                ),
-            )
-        if mcp_settings.auth_bearer_token is not None:
-            middleware.append(
-                Middleware(_BearerAuthMiddleware, token=mcp_settings.auth_bearer_token),
-            )
-
-        starlette_app = Starlette(
-            debug=(mcp_settings.log_level == "DEBUG"),
-            routes=all_routes,
-            middleware=middleware,
-            lifespan=combined_lifespan,
-        )
-
-        starlette_app.router.redirect_slashes = False
-
-        server_app = _TransportSecurityAdapter(
-            starlette_app,
-            security_settings,
-            allow_any_origin=_allows_any_origin(mcp_settings),
-        )
-
-        config = uvicorn.Config(
-            server_app,
-            host=mcp_settings.bind_host,
-            port=mcp_settings.port,
-            log_level=mcp_settings.log_level.lower(),
-            access_log=False,
-            timeout_graceful_shutdown=5,
-        )
-        http_server = uvicorn.Server(config)
-        stdio_exit.attach(http_server)
-
-        _log_server_urls(mcp_settings, default_server_params, active_named_server_params)
-
-        logger.debug(
-            "Serving incoming MCP requests on %s:%s",
-            mcp_settings.bind_host,
-            mcp_settings.port,
-        )
-        try:
-            await http_server.serve()
-        except KeyboardInterrupt as exc:
-            # Uvicorn can re-raise SIGINT directly on Python 3.10. Let the task
-            # groups close before propagating it, so they do not wrap the interrupt.
-            return exc
-
-    return None
+    finally:
+        if sigterm_state is not None and sigterm_state["pending"]:
+            # The stdio clients are now closed; preserve conventional SIGTERM exit.
+            signal.raise_signal(signal.SIGTERM)
 
 
 async def run_mcp_server(
