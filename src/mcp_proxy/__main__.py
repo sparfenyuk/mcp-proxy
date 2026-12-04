@@ -489,6 +489,13 @@ def _configure_named_servers_from_cli(
                 name,
             )
             continue
+        if name in named_stdio_params:
+            logger.error(
+                "Duplicate --named-server NAME '%s'. Each named server must "
+                "have a unique name. Exiting.",
+                name,
+            )
+            sys.exit(1)
         try:
             command_parts = shlex.split(command_string)
             if not command_parts:  # Handle empty command_string
