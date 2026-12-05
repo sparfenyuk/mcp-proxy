@@ -129,6 +129,39 @@ async def main():
 asyncio.run(main())
 """
 
+_BUSY_STDIO_SERVER = """
+import asyncio
+import os
+import pathlib
+import sys
+import time
+
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import TextContent, Tool
+
+pid_file = pathlib.Path(sys.argv[1])
+call_entered = pathlib.Path(sys.argv[2])
+pid_file.write_text(str(os.getpid()))
+server = Server("busy-test")
+
+@server.list_tools()
+async def list_tools():
+    return [Tool(name="hang", description="Block the event loop", inputSchema={"type": "object"})]
+
+@server.call_tool()
+async def call_tool(name, arguments):
+    call_entered.touch()
+    time.sleep(600)
+    return [TextContent(type="text", text="finished")]
+
+async def main():
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
+
+asyncio.run(main())
+"""
+
 
 def _backend_entry_handler(
     entry_event: asyncio.Event,
@@ -326,6 +359,16 @@ async def _wait_for_pid_reaped(pid_file: Path) -> None:
         await asyncio.sleep(0.02)
     message = f"child PID {pid} was not reaped"
     raise AssertionError(message)
+
+
+async def _kill_reaped_child(pid_file: Path) -> None:
+    """Kill the child recorded in ``pid_file`` and wait for the PID to disappear."""
+    if not await asyncio.to_thread(pid_file.exists):
+        return
+    pid = int(await asyncio.to_thread(pid_file.read_text))
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    await _wait_for_pid_reaped(pid_file)
 
 
 def _issue198_stdio_server_script(  # noqa: PLR0913
@@ -2571,6 +2614,85 @@ async def test_sigterm_bounds_shutdown_with_pending_streamable_call(tmp_path: Pa
         assert elapsed is not None
         assert elapsed >= 4
         assert b"timeout graceful shutdown exceeded" in output.lower()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="SIGTERM and PID checks are unavailable on Windows"
+)
+async def test_sigterm_reaps_busy_stdio_child(tmp_path: Path) -> None:
+    """SIGTERM lets the transport stack terminate a child that ignores stdin EOF."""
+    pid_file = tmp_path / "child-pid"
+    call_entered = tmp_path / "child-call-entered"
+    child_script = tmp_path / "busy_child.py"
+    child_script.write_text(_BUSY_STDIO_SERVER)
+    process = await _start_named_stdio_proxy(
+        [
+            (
+                "busy",
+                shlex.join(
+                    [sys.executable, str(child_script), str(pid_file), str(call_entered)],
+                ),
+            ),
+        ],
+        initialization_timeout=10,
+    )
+    call_task: asyncio.Task[t.Any] | None = None
+    drain_task: asyncio.Task[None] | None = None
+    assert process.stdout is not None
+    output_lines: list[str] = []
+
+    async def drain_output() -> None:
+        assert process.stdout is not None
+        while line := await process.stdout.readline():
+            output_lines.append(line.decode(errors="replace"))
+
+    try:
+        base_url, startup_output = await _wait_for_proxy_url(process)
+        output_lines.append(startup_output)
+        drain_task = asyncio.create_task(drain_output())
+        await _wait_for_file(pid_file)
+        async with custom_httpx_client(timeout=httpx.Timeout(None)) as client:
+            headers = await _initialize_streamable_http(client, f"{base_url}/servers/busy/mcp")
+            call_task = asyncio.create_task(
+                client.post(
+                    f"{base_url}/servers/busy/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        **types.CallToolRequest(
+                            params=types.CallToolRequestParams(name="hang", arguments={}),
+                        ).model_dump(by_alias=True, mode="json", exclude_none=True),
+                    },
+                    headers=headers,
+                ),
+            )
+            try:
+                await _wait_for_file(call_entered)
+                process.send_signal(signal.SIGTERM)
+                deadline = asyncio.get_running_loop().time() + 12
+                while process.returncode is None:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        message = "proxy did not exit after SIGTERM\n" + "".join(output_lines)
+                        raise AssertionError(message)
+                    await asyncio.sleep(0.02)
+            finally:
+                call_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await call_task
+        await _wait_for_pid_reaped(pid_file)
+    finally:
+        if drain_task is not None:
+            drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await drain_task
+        await _kill_reaped_child(pid_file)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+    assert process.returncode == 128 + signal.SIGTERM, "".join(output_lines)
+    _assert_pid_reaped(pid_file)
 
 
 @pytest.mark.parametrize("named", [False, True])
