@@ -5,10 +5,13 @@ import hmac
 import logging
 import math
 import os
+import signal
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from types import FrameType
 from typing import Any, Final, Literal
 from urllib.parse import SplitResult, urlsplit
 
@@ -685,6 +688,32 @@ def _server_status_key(identity: str | None, has_default_name_collision: bool) -
     return "default" if identity is None else identity
 
 
+@contextlib.contextmanager
+def _capture_sigterm(on_signal: Callable[[], None]) -> Iterator[None]:
+    """Keep SIGTERM from killing the process before its stdio children close.
+
+    Uvicorn restores the original SIGTERM handler and re-raises the signal
+    from ``serve()``. The default action would kill the process while the
+    transport exit stack is still unwinding, so the stdio children never
+    receive their termination. The installed handler only records the signal
+    (and stops startup), leaving the exit stack to close the children first.
+    """
+    if sys.platform == "win32" or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def handle(_signum: int, _frame: FrameType | None) -> None:
+        on_signal()
+
+    signal.signal(signal.SIGTERM, handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 async def _serve_mcp_server(
     mcp_settings: MCPServerSettings,
     default_server_params: StdioServerParameters | None,
@@ -842,17 +871,29 @@ async def run_mcp_server(
     security_settings = _create_transport_security_settings(mcp_settings)
     named_server_params = {} if named_server_params is None else named_server_params
     stdio_exit = _StdioExitWatch()
+    sigterm_received = False
 
-    with anyio.CancelScope() as startup_cancel_scope:
-        stdio_exit.startup_cancel_scope = startup_cancel_scope
-        interrupt = await _serve_mcp_server(
-            mcp_settings,
-            default_server_params,
-            named_server_params,
-            security_settings,
-            stdio_exit,
-        )
-        if interrupt is not None:
-            raise interrupt
+    def on_sigterm() -> None:
+        nonlocal sigterm_received
+        sigterm_received = True
+        # Uvicorn owns the signal once serve() starts; only interrupt startup here.
+        if stdio_exit.http_server is None and stdio_exit.startup_cancel_scope is not None:
+            stdio_exit.startup_cancel_scope.cancel()
+
+    with _capture_sigterm(on_sigterm):
+        with anyio.CancelScope() as startup_cancel_scope:
+            stdio_exit.startup_cancel_scope = startup_cancel_scope
+            interrupt = await _serve_mcp_server(
+                mcp_settings,
+                default_server_params,
+                named_server_params,
+                security_settings,
+                stdio_exit,
+            )
+            if interrupt is not None:
+                raise interrupt
+
+    if sigterm_received:
+        raise SystemExit(128 + int(signal.SIGTERM))
 
     stdio_exit.exit_if_exited()
