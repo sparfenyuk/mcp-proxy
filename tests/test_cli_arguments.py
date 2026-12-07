@@ -466,6 +466,55 @@ def test_client_auth_modes_dispatch_without_connecting(
 
 
 @pytest.mark.parametrize(
+    ("verify_flags", "expected_verify"),
+    [
+        (["--no-verify-ssl"], False),
+        (["--verify-ssl", "ca.pem"], "ca.pem"),
+    ],
+)
+def test_oauth2_token_request_uses_verify_ssl(
+    parser: ArgumentParser,
+    verify_flags: list[str],
+    expected_verify: bool | str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The OAuth2 token request uses the same SSL verification as the MCP connection."""
+    args = parser.parse_args(
+        [
+            *verify_flags,
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "https://tokens.example/oauth",
+            "https://example.com/sse",
+        ],
+    )
+    captured: dict[str, t.Any] = {}
+
+    async def capture_run(
+        _url: str,
+        _headers: t.Any = None,  # noqa: ANN401
+        auth: t.Any = None,  # noqa: ANN401
+        **_kwargs: t.Any,  # noqa: ANN401
+    ) -> None:
+        captured["auth"] = auth
+
+    monkeypatch.setattr(cli, "run_sse_client", capture_run)
+    with patch("httpx.Client") as client_class:
+        _handle_sse_client_mode(
+            args,
+            logging.getLogger(__name__),
+            verify_ssl=_normalize_verify_ssl(args.verify_ssl),
+        )
+
+    client_class.assert_called_once_with(verify=expected_verify)
+    assert isinstance(captured["auth"], OAuth2ClientCredentials)
+    assert captured["auth"].client is client_class.return_value
+
+
+@pytest.mark.parametrize(
     "invalid_name",
     ["", " ", ".", "..", "a/b", "{x:path}", "bad?q=1", "bad#frag", "bad name"],
 )
