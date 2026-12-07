@@ -563,3 +563,25 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
     assert "visible-sse-warning-marker" in output
     assert "visible-sse-error-marker" in output
     assert "200 OK" in output
+
+
+def test_custom_ca_bundle_path_does_not_leak_to_debug_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Diagnostics must not reveal a filesystem path provided for TLS verification."""
+    options: dict[str, Any] = {}
+
+    def capture_client(**kwargs: Any) -> object:  # noqa: ANN401
+        options.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("mcp_proxy.httpx_client.httpx.AsyncClient", capture_client)
+    private_path = "C:/private/certificates/secret-ca-bundle.pem"
+    with caplog.at_level(logging.DEBUG, logger="mcp_proxy.httpx_client"):
+        custom_httpx_client(verify_ssl=private_path)
+
+    assert options["verify"] == private_path
+    assert "custom certificate bundle" in caplog.text
+    assert private_path not in caplog.text
+    assert "secret-ca-bundle.pem" not in caplog.text
