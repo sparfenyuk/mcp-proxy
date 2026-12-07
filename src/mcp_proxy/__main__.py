@@ -18,6 +18,7 @@ import sys
 import typing as t
 from importlib.metadata import version
 
+import httpx
 from httpx import Auth, BasicAuth, DigestAuth
 from httpx_auth import OAuth2ClientCredentials
 from mcp.client.stdio import StdioServerParameters
@@ -378,10 +379,14 @@ def _handle_sse_client_mode(
 
     auth: Auth | None = None
     if client_id and client_secret and token_url:
+        # httpx-auth requests the token with its own client, so give it the
+        # SSL verification setting of the MCP connection.
+        token_client = httpx.Client(verify=verify_ssl) if verify_ssl is not None else None
         auth = OAuth2ClientCredentials(
             client_id=client_id,
             client_secret=client_secret,
             token_url=token_url,
+            client=token_client,
         )
     elif client_id is not None or client_secret is not None or token_url is not None:
         logger.error(
