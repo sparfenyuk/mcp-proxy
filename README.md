@@ -269,6 +269,24 @@ The JSON file should follow this structure:
 - `enabled`: (Optional) If `false`, this server definition will be skipped. Defaults to `true`.
 - `timeout` and `transportType`: These fields are present in standard MCP client configurations but are currently **ignored** by `mcp-proxy` when loading named servers. The transport type is implicitly "stdio".
 
+### Connect a Streamable HTTP client to existing SSE servers
+
+Suppose two MCP servers already serve SSE at `http://127.0.0.1:9001/sse` and
+`http://127.0.0.1:9002/sse`. With `mcp-proxy` on your `PATH`, run:
+
+```bash
+mcp-proxy --port=8080 \
+  --named-server east 'mcp-proxy --transport=sse http://127.0.0.1:9001/sse' \
+  --named-server west 'mcp-proxy --transport=sse http://127.0.0.1:9002/sse'
+```
+
+The outer proxy starts one stdio client per name. Each inner `mcp-proxy` connects
+to its own SSE URL. Add a Streamable HTTP connection to your MCP client for each
+server you want to use:
+
+- `east` → `http://127.0.0.1:8080/servers/east/mcp`
+- `west` → `http://127.0.0.1:8080/servers/west/mcp`
+
 ## Installation
 
 ### Installing via PyPI
