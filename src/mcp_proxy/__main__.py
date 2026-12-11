@@ -470,6 +470,24 @@ def _load_named_servers_from_config(
         sys.exit(1)
 
 
+_QUOTE_CHARS = ("'", '"')
+
+
+def _split_command_string(command_string: str, *, windows: bool) -> list[str]:
+    r"""Split a CLI command string into argv tokens.
+
+    POSIX rules treat backslashes as escapes, which mangles Windows paths such as
+    ``C:\Users\dev\srv.exe``. On Windows, split with ``posix=False`` (backslashes kept
+    literally) and strip a matching pair of outer quotes from each token.
+    """
+    if not windows:
+        return shlex.split(command_string)
+    return [
+        token[1:-1] if len(token) > 1 and token[0] == token[-1] in _QUOTE_CHARS else token
+        for token in shlex.split(command_string, posix=False)
+    ]
+
+
 def _configure_named_servers_from_cli(
     named_server_definitions: list[tuple[str, str]],
     base_env: dict[str, str],
@@ -490,7 +508,7 @@ def _configure_named_servers_from_cli(
             )
             continue
         try:
-            command_parts = shlex.split(command_string)
+            command_parts = _split_command_string(command_string, windows=os.name == "nt")
             if not command_parts:  # Handle empty command_string
                 logger.error("Empty COMMAND_STRING for named server '%s'. Skipping.", name)
                 continue

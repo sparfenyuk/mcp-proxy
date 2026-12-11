@@ -500,3 +500,65 @@ def test_cli_named_server_accepts_safe_path_segment_names(valid_name: str) -> No
     assert set(configured) == {valid_name}
     assert configured[valid_name].command == "echo"
     assert configured[valid_name].args == ["ok"]
+
+
+@pytest.mark.parametrize(
+    ("command_string", "expected"),
+    [
+        (
+            r"C:\Users\dev\srv.exe --port 8080",
+            [r"C:\Users\dev\srv.exe", "--port", "8080"],
+        ),
+        (
+            r'"C:\Program Files\My App\srv.exe" --port 8080',
+            [r"C:\Program Files\My App\srv.exe", "--port", "8080"],
+        ),
+        (
+            r"'C:\Program Files\My App\srv.exe' --config 'C:\My Data\cfg.json'",
+            [r"C:\Program Files\My App\srv.exe", "--config", r"C:\My Data\cfg.json"],
+        ),
+    ],
+)
+def test_split_command_string_windows_preserves_backslashes(
+    command_string: str,
+    expected: list[str],
+) -> None:
+    """Windows command strings keep backslashes and drop matching outer quotes."""
+    assert cli._split_command_string(command_string, windows=True) == expected  # noqa: SLF001
+
+
+def test_split_command_string_posix_unchanged() -> None:
+    """POSIX splitting still treats backslashes as escapes and strips quotes."""
+    assert cli._split_command_string(  # noqa: SLF001
+        r"""/opt/my\ app/srv --name 'a b' "c\"d" """,
+        windows=False,
+    ) == ["/opt/my app/srv", "--name", "a b", 'c"d']
+
+
+@pytest.mark.parametrize(
+    ("command_string", "expected_command", "expected_args"),
+    [
+        (r"C:\Users\dev\srv.exe --port 8080", r"C:\Users\dev\srv.exe", ["--port", "8080"]),
+        (
+            r'"C:\Program Files\My App\srv.exe" --port 8080',
+            r"C:\Program Files\My App\srv.exe",
+            ["--port", "8080"],
+        ),
+    ],
+)
+def test_cli_named_server_windows_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    command_string: str,
+    expected_command: str,
+    expected_args: list[str],
+) -> None:
+    """On Windows, --named-server command strings keep backslash paths intact."""
+    monkeypatch.setattr(cli.os, "name", "nt")
+    configured = cli._configure_named_servers_from_cli(  # noqa: SLF001
+        [("win", command_string)],
+        {},
+        logging.getLogger(__name__),
+    )
+
+    assert configured["win"].command == expected_command
+    assert configured["win"].args == expected_args
