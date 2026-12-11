@@ -526,6 +526,133 @@ async def test_nonloopback_bind_derives_default_and_maximum_port_origins(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("settings", "cases"),
+    [
+        pytest.param(
+            MCPServerSettings(
+                bind_host="Example.COM",
+                port=8080,
+                allowed_hosts=["MCP.Example.COM"],
+                allow_origins=["HTTPS://EXAMPLE.COM:9443"],
+            ),
+            {
+                "bind-host": ([(b"host", b"example.com:8080")], 200),
+                "bind-host-bare": ([(b"host", b"example.com")], 200),
+                "allowed-host": ([(b"host", b"mcp.example.com")], 200),
+                "configured-origin": (
+                    [(b"host", b"example.com:8080"), (b"origin", b"https://example.com:9443")],
+                    200,
+                ),
+                "derived-origin": (
+                    [(b"host", b"example.com:8080"), (b"origin", b"http://example.com:8080")],
+                    200,
+                ),
+                "other-host": ([(b"host", b"other.example.com:8080")], 421),
+                "other-origin-port": (
+                    [(b"host", b"example.com:8080"), (b"origin", b"https://example.com:9444")],
+                    403,
+                ),
+            },
+            id="uppercase-config-lowercase-headers",
+        ),
+        pytest.param(
+            MCPServerSettings(
+                bind_host="example.com",
+                port=8080,
+                allowed_hosts=["mcp.example.com", "proxy.example.com:*"],
+                allow_origins=["https://example.com:9443"],
+            ),
+            {
+                "bind-host": ([(b"host", b"EXAMPLE.com:8080")], 200),
+                "allowed-host": ([(b"host", b"MCP.EXAMPLE.COM")], 200),
+                "wildcard-port-host": ([(b"host", b"Proxy.Example.Com:9000")], 200),
+                "configured-origin": (
+                    [(b"host", b"Example.Com:8080"), (b"origin", b"HTTPS://EXAMPLE.COM:9443")],
+                    200,
+                ),
+                "derived-origin": (
+                    [(b"host", b"example.com:8080"), (b"origin", b"HTTP://Example.Com:8080")],
+                    200,
+                ),
+                "loopback-origin": (
+                    [(b"host", b"LOCALHOST:8080"), (b"origin", b"HTTP://LocalHost:3000")],
+                    200,
+                ),
+                "other-host": ([(b"host", b"OTHER.EXAMPLE.COM:8080")], 421),
+                "other-origin-scheme": (
+                    [(b"host", b"example.com:8080"), (b"origin", b"HTTP://EXAMPLE.COM:9443")],
+                    403,
+                ),
+            },
+            id="lowercase-config-uppercase-headers",
+        ),
+    ],
+)
+async def test_host_and_origin_match_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: MCPServerSettings,
+    cases: dict[str, tuple[list[tuple[bytes, bytes]], int]],
+) -> None:
+    """Scheme and host compare case-insensitively without loosening port or scheme checks."""
+    statuses: dict[str, int] = {}
+
+    async def capture_app(app: Any) -> None:  # noqa: ANN401
+        for name, (headers, _) in cases.items():
+            messages, _ = await _request(app, "/status", headers)
+            statuses[name] = next(
+                message["status"]
+                for message in messages
+                if message["type"] == "http.response.start"
+            )
+
+    await _run_production_server(monkeypatch, settings, capture_app)
+
+    assert statuses == {name: expected for name, (_, expected) in cases.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured_origin", "request_origin"),
+    [
+        ("HTTPS://BROWSER.EXAMPLE:9443", b"https://browser.example:9443"),
+        ("https://browser.example:9443", b"HTTPS://Browser.Example:9443"),
+    ],
+)
+async def test_cors_preflight_matches_origin_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+    configured_origin: str,
+    request_origin: bytes,
+) -> None:
+    """CORS allows a configured origin regardless of scheme/host letter case."""
+    results: list[tuple[list[dict[str, Any]], int]] = []
+
+    async def capture_app(app: Any) -> None:  # noqa: ANN401
+        results.append(
+            await _request(
+                app,
+                "/status",
+                [
+                    (b"host", b"localhost"),
+                    (b"origin", request_origin),
+                    (b"access-control-request-method", b"GET"),
+                ],
+                method="OPTIONS",
+            ),
+        )
+
+    await _run_production_server(
+        monkeypatch,
+        MCPServerSettings(bind_host="127.0.0.1", port=0, allow_origins=[configured_origin]),
+        capture_app,
+    )
+
+    start = results[0][0][0]
+    assert start["status"] == 200
+    assert dict(start["headers"])[b"access-control-allow-origin"] == b"https://browser.example:9443"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("allowed_hosts", "allow_origins"),
     [
         ([""], None),
