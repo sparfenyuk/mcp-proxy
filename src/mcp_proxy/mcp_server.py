@@ -14,6 +14,7 @@ from urllib.parse import SplitResult, urlsplit
 
 import anyio
 import uvicorn
+from anyio.abc import TaskGroup, TaskStatus
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server import Server as MCPServerSDK  # Renamed to avoid conflict
@@ -65,6 +66,7 @@ class MCPServerSettings:
     allowed_hosts: list[str] | None = None
     initialization_timeout: float | None = None
     auth_bearer_token: str | None = None
+    parallel_startup: bool = False
 
 
 def _valid_bearer_token_bytes(token: bytes) -> bool:
@@ -481,12 +483,13 @@ class _StdioExitWatch:
         self.active: set[str | None] = set()
         self.closing: set[str | None] = set()
         self.startup_cancel_scope: anyio.CancelScope | None = None
-        self.startup_stage = "spawn"
+        # Per identity, so concurrent startups classify their own failures.
+        self.startup_stages: dict[str | None, str] = {}
 
     def begin(self, identity: str | None) -> None:
         self.starting.add(identity)
         self.startup_exited.discard(identity)
-        self.startup_stage = "spawn"
+        self.startup_stages[identity] = "spawn"
 
     def activate(self, identity: str | None) -> None:
         if identity in self.startup_exited:
@@ -575,18 +578,18 @@ async def _prepare_stdio_server_routes(
     """Prepare one stdio backend and register its lifetimes on the supplied stack."""
     stdio_exit.begin(identity)
     stdio_streams = await stack.enter_async_context(stdio_exit.client(params, identity))
-    stdio_exit.startup_stage = "session"
+    stdio_exit.startup_stages[identity] = "session"
     session = await stack.enter_async_context(ClientSession(*stdio_streams))
-    stdio_exit.startup_stage = "initialize"
+    stdio_exit.startup_stages[identity] = "initialize"
     with anyio.fail_after(settings.initialization_timeout):
         proxy = await create_proxy_server(session)
 
-    stdio_exit.startup_stage = "routes"
+    stdio_exit.startup_stages[identity] = "routes"
     instance_routes, http_manager = create_single_instance_routes(
         proxy,
         stateless_instance=settings.stateless,
     )
-    stdio_exit.startup_stage = "manager"
+    stdio_exit.startup_stages[identity] = "manager"
     await stack.enter_async_context(http_manager.run())
     stdio_exit.activate(identity)
     return instance_routes
@@ -639,12 +642,91 @@ async def _prepare_named_stdio_server_routes(
             await attempt_stack.aclose()
         finally:
             stdio_exit.abandon(name)
-        category = _named_startup_failure_category(error, stdio_exit.startup_stage)
+        category = _named_startup_failure_category(error, stdio_exit.startup_stages[name])
         if category is not None:
             raise _StdioStartupFailureError(category) from None
         raise
     stack.push_async_exit(attempt_stack.pop_all())
     return instance_routes
+
+
+async def _start_named_server(
+    stack: contextlib.AsyncExitStack,
+    stdio_exit: _StdioExitWatch,
+    params: StdioServerParameters,
+    settings: MCPServerSettings,
+    name: str,
+) -> list[BaseRoute] | _StdioStartupFailureError:
+    """Return a named backend's routes, or the supported failure that skips it."""
+    logger.info("Setting up named server '%s': %s %s", name, params.command, " ".join(params.args))
+    try:
+        return await _prepare_named_stdio_server_routes(stack, stdio_exit, params, settings, name)
+    except _StdioStartupFailureError as error:
+        return error
+
+
+@contextlib.asynccontextmanager
+async def _backend_task_group() -> AsyncIterator[tuple[TaskGroup, anyio.Event]]:
+    """Hold backend tasks until shutdown without wrapping the caller's errors in a group."""
+    shutdown = anyio.Event()
+    body_error: BaseException | None = None
+    async with anyio.create_task_group() as backends:
+        try:
+            yield backends, shutdown
+        except anyio.get_cancelled_exc_class():
+            raise
+        except BaseException as error:  # noqa: BLE001 - re-raised once the backends have closed
+            body_error = error
+        finally:
+            shutdown.set()
+    if body_error is not None:
+        raise body_error
+
+
+async def _start_named_servers_concurrently(
+    stack: contextlib.AsyncExitStack,
+    stdio_exit: _StdioExitWatch,
+    named_server_params: dict[str, StdioServerParameters],
+    settings: MCPServerSettings,
+) -> dict[str, list[BaseRoute] | _StdioStartupFailureError]:
+    """Start every named backend at once; each one's task owns its lifetimes until shutdown.
+
+    anyio requires a context to exit in the task that entered it, so each backend keeps its
+    own exit stack in a long-lived task. The outer stack owns that task group, which signals
+    shutdown before it exits. A fatal error cancels the backends still starting and is raised
+    unwrapped, as in sequential startup.
+    """
+    backends, shutdown = await stack.enter_async_context(_backend_task_group())
+    outcomes: dict[str, list[BaseRoute] | _StdioStartupFailureError] = {}
+    fatal: list[BaseException] = []
+
+    async def run_backend(
+        name: str,
+        params: StdioServerParameters,
+        *,
+        task_status: TaskStatus[list[BaseRoute] | _StdioStartupFailureError],
+    ) -> None:
+        async with contextlib.AsyncExitStack() as backend_stack:
+            outcome = await _start_named_server(backend_stack, stdio_exit, params, settings, name)
+            task_status.started(outcome)
+            if not isinstance(outcome, _StdioStartupFailureError):
+                await shutdown.wait()
+
+    async def start_backend(name: str, params: StdioServerParameters) -> None:
+        try:
+            outcomes[name] = await backends.start(run_backend, name, params)
+        except anyio.get_cancelled_exc_class():
+            raise
+        except BaseException as error:  # noqa: BLE001 - re-raised below, outside the group
+            fatal.append(error)
+            starters.cancel_scope.cancel()
+
+    async with anyio.create_task_group() as starters:
+        for name, params in named_server_params.items():
+            starters.start_soon(start_backend, name, params)
+    if fatal:
+        raise fatal[0]
+    return outcomes
 
 
 def _log_server_urls(
@@ -728,26 +810,26 @@ async def _serve_mcp_server(
             default_status_key = _server_status_key(None, has_default_name_collision)
             _global_status["server_instances"][default_status_key] = "configured"
 
-        # Setup named servers
+        # Setup named servers, in config order whether started one by one or concurrently
+        concurrent_outcomes = (
+            await _start_named_servers_concurrently(
+                stack, stdio_exit, named_server_params, mcp_settings
+            )
+            if mcp_settings.parallel_startup
+            else {}
+        )
         for name, params in named_server_params.items():
             status_key = _server_status_key(name, has_default_name_collision)
-            logger.info(
-                "Setting up named server '%s': %s %s",
-                name,
-                params.command,
-                " ".join(params.args),
+            instance_routes_named = (
+                concurrent_outcomes[name]
+                if mcp_settings.parallel_startup
+                else await _start_named_server(stack, stdio_exit, params, mcp_settings, name)
             )
-            try:
-                instance_routes_named = await _prepare_named_stdio_server_routes(
-                    stack,
-                    stdio_exit,
-                    params,
-                    mcp_settings,
-                    name,
-                )
-            except _StdioStartupFailureError as error:
+            if isinstance(instance_routes_named, _StdioStartupFailureError):
                 _global_status["server_instances"][status_key] = "failed"
-                logger.warning("Skipping named server '%s' after %s", name, error.category)
+                logger.warning(
+                    "Skipping named server '%s' after %s", name, instance_routes_named.category
+                )
                 continue
 
             # Mount these routes under /servers/<name>/
