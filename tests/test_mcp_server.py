@@ -427,6 +427,7 @@ async def _start_named_stdio_proxy(
     servers: list[tuple[str, str]],
     *,
     initialization_timeout: float = 1,
+    parallel_startup: bool = False,
 ) -> asyncio.subprocess.Process:
     command = [
         sys.executable,
@@ -439,6 +440,8 @@ async def _start_named_stdio_proxy(
         "--initialization-timeout",
         str(initialization_timeout),
     ]
+    if parallel_startup:
+        command.append("--parallel-startup")
     for name, server_command in servers:
         command.extend(["--named-server", name, server_command])
     return await asyncio.create_subprocess_exec(
@@ -1829,6 +1832,65 @@ async def test_named_stdio_startup_failure_keeps_healthy_siblings_serving(  # no
 @pytest.mark.skipif(
     sys.platform == "win32", reason="PID liveness checks are unavailable on Windows"
 )
+async def test_parallel_startup_skips_timed_out_server_and_serves_siblings_in_order(
+    tmp_path: Path,
+) -> None:
+    """With --parallel-startup, real children start together and keep the sequential contract."""
+    names = ("good", "broken", "later")
+    pid_files = {name: tmp_path / f"{name}-pid" for name in names}
+    servers = []
+    for name in names:
+        script = tmp_path / f"{name}.py"
+        script.write_text(
+            _issue198_stdio_server_script(
+                name,
+                pid_files[name],
+                tmp_path / f"{name}-stopped",
+                mode="timeout" if name == "broken" else "healthy",
+            ),
+        )
+        servers.append((name, shlex.join([sys.executable, str(script)])))
+    process = await _start_named_stdio_proxy(
+        servers,
+        initialization_timeout=0.5,
+        parallel_startup=True,
+    )
+    try:
+        base_url, startup_output = await _wait_for_proxy_url(process)
+        async with custom_httpx_client(timeout=httpx.Timeout(8)) as client:
+            status_response = await client.get(f"{base_url}/status")
+        assert list(status_response.json()["server_instances"].items()) == [
+            ("good", "configured"),
+            ("broken", "failed"),
+            ("later", "configured"),
+        ]
+        await _exercise_backend(base_url, "/servers/good", "issue198-good")
+        await _exercise_backend(base_url, "/servers/later", "issue198-later")
+        assert "/servers/broken/" not in startup_output
+        assert startup_output.index("/servers/good/mcp") < startup_output.index(
+            "/servers/later/mcp",
+        )
+        assert "Skipping named server 'broken' after initialization timeout" in startup_output
+        await _wait_for_file(tmp_path / "broken-stopped")
+        _assert_pid_reaped(pid_files["broken"])
+    finally:
+        if process.returncode is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(process.wait(), timeout=12)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+        await process.communicate()
+        for name, pid_file in pid_files.items():
+            if pid_file.exists():
+                await _wait_for_file(tmp_path / f"{name}-stopped")
+                _assert_pid_reaped(pid_file)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="PID liveness checks are unavailable on Windows"
+)
 async def test_named_route_template_name_cannot_capture_healthy_server(tmp_path: Path) -> None:
     """A rejected Starlette path template cannot capture a healthy named route."""
     template_pid = tmp_path / "template-pid"
@@ -2121,14 +2183,188 @@ async def test_named_startup_does_not_skip_unsupported_or_cleanup_errors(
             assert "issue198 cleanup failure" in str(exc_info.value)
 
 
+class _FakeNamedBackends:
+    """Stand-ins for the stdio, session and initialize steps of named backends.
+
+    Each backend is identified by its ``StdioServerParameters.command``. Initialization
+    sleeps for the backend's delay, or raises its error, and the class records how many
+    initializations overlapped and which stdio contexts were closed.
+    """
+
+    def __init__(self, behaviour: dict[str, float | BaseException]) -> None:
+        self.behaviour = behaviour
+        self.in_flight = 0
+        self.peak_in_flight = 0
+        self.cancelled: list[str] = []
+        self.closed: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def stdio_client(
+        self,
+        params: StdioServerParameters,
+    ) -> t.AsyncIterator[tuple[t.Any, t.Any]]:
+        try:
+            yield _OpenStdout(), params.command
+        finally:
+            self.closed.append(params.command)
+
+    @staticmethod
+    def client_session(_read_stream: t.Any, name: str) -> t.Any:  # noqa: ANN401
+        return contextlib.nullcontext(name)
+
+    async def create_proxy_server(self, name: str) -> str:
+        self.in_flight += 1
+        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+        try:
+            behaviour = self.behaviour[name]
+            if isinstance(behaviour, BaseException):
+                await anyio.sleep(0.05)
+                raise behaviour
+            await anyio.sleep(behaviour)
+        except anyio.get_cancelled_exc_class():
+            self.cancelled.append(name)
+            raise
+        finally:
+            self.in_flight -= 1
+        return name
+
+    @contextlib.contextmanager
+    def patched(self) -> t.Iterator[tuple[MagicMock, MagicMock]]:
+        _, _, _, mock_http_manager, mock_routes = setup_async_context_mocks()
+        with (
+            patch("mcp_proxy.mcp_server.stdio_client", side_effect=self.stdio_client),
+            patch("mcp_proxy.mcp_server.ClientSession", side_effect=self.client_session),
+            patch(
+                "mcp_proxy.mcp_server.create_proxy_server",
+                side_effect=self.create_proxy_server,
+            ),
+            patch(
+                "mcp_proxy.mcp_server.create_single_instance_routes",
+                return_value=(mock_routes, mock_http_manager),
+            ),
+            patch("mcp_proxy.mcp_server.Starlette") as mock_starlette,
+            patch("uvicorn.Server") as mock_uvicorn_server,
+        ):
+            mock_uvicorn_server.return_value = AsyncMock()
+            yield mock_starlette, mock_uvicorn_server
+
+
+@pytest.mark.parametrize("parallel_startup", [False, True])
+async def test_parallel_startup_overlaps_named_servers_and_keeps_order_and_skips(
+    *,
+    parallel_startup: bool,
+) -> None:
+    """Concurrent startup takes about the slowest server, not the sum, and changes nothing else.
+
+    Sequential and concurrent startup give the same routes in config order, the same
+    ``/status`` keys and values, the same skipped server and the same cleanup at shutdown.
+    """
+    from mcp_proxy.mcp_server import _global_status  # noqa: PLC0415
+
+    _global_status["server_instances"].clear()
+    delays = {"slow": 0.8, "broken": 0.0, "medium": 0.6, "fast": 0.4}
+    backends = _FakeNamedBackends(
+        {
+            **delays,
+            "broken": McpError(types.ErrorData(code=-32000, message="issue198 init failure")),
+        },
+    )
+    settings = MCPServerSettings(
+        bind_host="127.0.0.1",
+        port=0,
+        parallel_startup=parallel_startup,
+    )
+    params = {name: StdioServerParameters(command=name) for name in delays}
+
+    with backends.patched() as (mock_starlette, mock_uvicorn_server):
+        started = anyio.current_time()
+        await run_mcp_server(settings, named_server_params=params)
+        elapsed = anyio.current_time() - started
+
+    routes = mock_starlette.call_args.kwargs["routes"]
+    assert [route.path for route in routes] == [
+        "/status",
+        "/servers/slow",
+        "/servers/medium",
+        "/servers/fast",
+    ]
+    assert list(_global_status["server_instances"].items()) == [
+        ("slow", "configured"),
+        ("broken", "failed"),
+        ("medium", "configured"),
+        ("fast", "configured"),
+    ]
+    mock_uvicorn_server.return_value.serve.assert_called_once()
+    assert sorted(backends.closed) == sorted(params)
+    assert backends.cancelled == []
+    if parallel_startup:
+        assert backends.peak_in_flight == len(params)
+        assert elapsed < max(delays.values()) + 0.5
+    else:
+        assert backends.peak_in_flight == 1
+        assert elapsed >= 0.9 * sum(delays.values())  # timers may fire one clock tick early
+
+
+async def test_parallel_startup_fatal_error_is_unwrapped_and_cancels_pending_servers() -> None:
+    """A fatal named error stays fatal: starting siblings are cancelled and every child closes."""
+    from mcp_proxy.mcp_server import _global_status  # noqa: PLC0415
+
+    _global_status["server_instances"].clear()
+    backends = _FakeNamedBackends(
+        {
+            "ready": 0.0,
+            "broken": RuntimeError("issue198 unsupported initialization error"),
+            "pending": 60.0,
+        },
+    )
+    settings = MCPServerSettings(bind_host="127.0.0.1", port=0, parallel_startup=True)
+    params = {name: StdioServerParameters(command=name) for name in backends.behaviour}
+
+    with (
+        backends.patched() as (_, mock_uvicorn_server),
+        anyio.fail_after(10),
+        pytest.raises(RuntimeError, match="issue198 unsupported initialization error"),
+    ):
+        await run_mcp_server(settings, named_server_params=params)
+
+    mock_uvicorn_server.assert_not_called()
+    assert backends.cancelled == ["pending"]
+    assert sorted(backends.closed) == sorted(params)
+    assert _global_status["server_instances"] == {}
+
+
+async def test_parallel_startup_exits_non_zero_when_no_named_server_starts() -> None:
+    """The no-server exit stays a plain SystemExit rather than an exception group."""
+    backends = _FakeNamedBackends(
+        {
+            name: McpError(types.ErrorData(code=-32000, message="issue198 init failure"))
+            for name in ("first", "second")
+        },
+    )
+    settings = MCPServerSettings(bind_host="127.0.0.1", port=0, parallel_startup=True)
+    params = {name: StdioServerParameters(command=name) for name in backends.behaviour}
+
+    with (
+        backends.patched() as (_, mock_uvicorn_server),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        await run_mcp_server(settings, named_server_params=params)
+
+    assert exc_info.value.code == 1
+    mock_uvicorn_server.assert_not_called()
+    assert sorted(backends.closed) == sorted(params)
+
+
 @pytest.mark.skipif(
     sys.platform == "win32", reason="SIGTERM and PID checks are unavailable on Windows"
 )
 @pytest.mark.parametrize("eof_delay", [0, 0.25])
+@pytest.mark.parametrize("parallel_startup", [False, True])
 async def test_active_named_server_exit_during_later_startup_aborts_proxy(
     tmp_path: Path,
     *,
     eof_delay: float,
+    parallel_startup: bool,
 ) -> None:
     """An already active backend dying during another initialization remains fatal."""
     good_pid = tmp_path / "good-pid"
@@ -2181,6 +2417,7 @@ async def test_active_named_server_exit_during_later_startup_aborts_proxy(
             ),
         ],
         initialization_timeout=10,
+        parallel_startup=parallel_startup,
     )
     try:
         await _wait_for_file(good_initialized)
@@ -2285,7 +2522,12 @@ async def test_active_exit_escalates_for_eof_and_sigterm_resistant_child(  # noq
 @pytest.mark.skipif(
     sys.platform == "win32", reason="PID liveness checks are unavailable on Windows"
 )
-async def test_external_cancellation_reaps_active_and_pending_named_servers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("parallel_startup", [False, True])
+async def test_external_cancellation_reaps_active_and_pending_named_servers(
+    tmp_path: Path,
+    *,
+    parallel_startup: bool,
+) -> None:
     """External cancellation propagates after pending and active child cleanup."""
     child_paths = {
         name: (
@@ -2312,7 +2554,12 @@ async def test_external_cancellation_reaps_active_and_pending_named_servers(tmp_
 
     task = asyncio.create_task(
         run_mcp_server(
-            MCPServerSettings(bind_host="127.0.0.1", port=0, initialization_timeout=20),
+            MCPServerSettings(
+                bind_host="127.0.0.1",
+                port=0,
+                initialization_timeout=20,
+                parallel_startup=parallel_startup,
+            ),
             named_server_params=params,
         ),
     )

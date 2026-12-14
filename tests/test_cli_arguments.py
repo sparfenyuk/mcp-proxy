@@ -336,6 +336,20 @@ def test_initialization_timeout_settings(parser: ArgumentParser, value: str | No
 
 
 @pytest.mark.parametrize(
+    ("argv", "expected"),
+    [([], False), (["--parallel-startup"], True), (["--no-parallel-startup"], False)],
+)
+def test_parallel_startup_settings(
+    parser: ArgumentParser,
+    argv: list[str],
+    *,
+    expected: bool,
+) -> None:
+    """Concurrent named-server startup is opt-in."""
+    assert _create_mcp_settings(parser.parse_args(argv)).parallel_startup is expected
+
+
+@pytest.mark.parametrize(
     "oauth_flags",
     [
         ["--client-id", "client-id-value"],

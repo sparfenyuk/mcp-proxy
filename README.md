@@ -174,6 +174,7 @@ Arguments
 | `--expose-header`                    | No                         | Headers added to `Access-Control-Expose-Headers`. Can be used multiple times. Defaults to `mcp-session-id`. | --expose-header Custom-Header              |
 | `--initialization-timeout SECONDS`   | No                         | Deadline for each stdio server initialization; default is unlimited. Cleanup may take additional time. | --initialization-timeout 30                 |
 | `--stateless`                        | No                         | Enable stateless mode for streamable http transports. Default is False                        | --no-stateless                              |
+| `--parallel-startup`                 | No                         | Start named stdio servers concurrently instead of one after another. Default is False         | --parallel-startup                          |
 | `--named-server NAME COMMAND_STRING` | No                         | Defines a named stdio server.                                                                 | --named-server fetch 'uvx mcp-server-fetch' |
 | `--named-server-config FILE_PATH`    | No                         | Path to a JSON file defining named stdio servers.                                             | --named-server-config /path/to/servers.json |
 | `--sse-port` (deprecated)            | No                         | Alias for `--port`; overridden when `--port` is supplied.                                    | —                                           |
@@ -230,6 +231,11 @@ initialization error, an initialization timeout, or stdout EOF observed before a
 marks it as `failed` in `/status` and continues with the remaining named servers. Failed servers have
 no routes or advertised endpoints. Other startup failures, cleanup failures, and failures in the
 positional server remain fatal. Startup exits with an error if none of the configured servers starts.
+
+Named servers start one after another by default. With `--parallel-startup` they start at the same
+time, so startup takes about as long as the slowest server rather than the sum of all of them. The
+same failure rules apply; a fatal failure also stops the named servers that are still starting.
+Routes, `/status` entries and advertised endpoints keep the configured order.
 
 **JSON Configuration File Format for `--named-server-config`:**
 
@@ -481,6 +487,8 @@ SSE server options:
                         A timeout fails proxy startup and does not limit tool calls. Cleanup may take additional time.
   --stateless, --no-stateless
                         Enable stateless mode for streamable http transports. Default is False
+  --parallel-startup, --no-parallel-startup
+                        Start named stdio servers concurrently instead of one after another. Default is False
   --sse-port SSE_PORT   (deprecated) Same as --port
   --sse-host SSE_HOST   (deprecated) Same as --host
   --allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]
