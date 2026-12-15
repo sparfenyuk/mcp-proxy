@@ -500,3 +500,51 @@ def test_cli_named_server_accepts_safe_path_segment_names(valid_name: str) -> No
     assert set(configured) == {valid_name}
     assert configured[valid_name].command == "echo"
     assert configured[valid_name].args == ["ok"]
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+@pytest.mark.parametrize(
+    ("cli_headers", "expected"),
+    [
+        ([], {"Authorization": "Bearer from-env"}),
+        (
+            [("Authorization", "Bearer from-cli")],
+            {"Authorization": "Bearer from-env"},
+        ),
+        (
+            [("authorization", "Bearer from-cli")],
+            {"Authorization": "Bearer from-env"},
+        ),
+        (
+            [("AUTHORIZATION", "Bearer from-cli"), ("X-Other", "kept")],
+            {"X-Other": "kept", "Authorization": "Bearer from-env"},
+        ),
+    ],
+)
+def test_api_access_token_replaces_authorization_header_in_any_case(
+    parser: ArgumentParser,
+    transport: str,
+    cli_headers: list[tuple[str, str]],
+    expected: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """API_ACCESS_TOKEN leaves a single Authorization header, whatever its --headers casing."""
+    monkeypatch.setenv("API_ACCESS_TOKEN", "from-env")
+    argv = ["--transport", transport, "https://example.com/mcp"]
+    for name, value in cli_headers:
+        argv = ["--headers", name, value, *argv]
+    args = parser.parse_args(argv)
+    captured: dict[str, t.Any] = {}
+
+    async def capture_run(
+        _url: str,
+        headers: dict[str, str] | None = None,
+        **_kwargs: t.Any,  # noqa: ANN401
+    ) -> None:
+        captured["headers"] = headers
+
+    monkeypatch.setattr(cli, "run_sse_client", capture_run)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", capture_run)
+    _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert captured["headers"] == expected

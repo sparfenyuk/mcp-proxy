@@ -366,6 +366,11 @@ def _handle_sse_client_mode(
     logger.debug("Starting SSE/StreamableHTTP client and stdio server")
     headers = dict(args_parsed.headers)
     if api_access_token := os.getenv("API_ACCESS_TOKEN", None):
+        # Header names are case-insensitive: drop any spelling given with --headers so the
+        # upstream receives exactly one Authorization header.
+        headers = {
+            name: value for name, value in headers.items() if name.lower() != "authorization"
+        }
         headers["Authorization"] = f"Bearer {api_access_token}"
 
     # Collect client credentials if provided
