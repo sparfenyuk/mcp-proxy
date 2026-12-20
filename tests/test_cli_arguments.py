@@ -17,6 +17,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from mcp_proxy import __main__ as cli
 from mcp_proxy.__main__ import (
+    _configure_named_servers_from_cli,
     _create_mcp_settings,
     _handle_sse_client_mode,
     _normalize_verify_ssl,
@@ -628,3 +629,25 @@ def test_sse_port_accepts_valid_values(parser: ArgumentParser, value: str) -> No
     """In-range --sse-port values still parse and reach the server settings."""
     args = parser.parse_args(["--sse-port", value, "uvx", "mcp-server-fetch"])
     assert _create_mcp_settings(args).port == int(value)
+
+
+def test_duplicate_named_server_name_exits() -> None:
+    """A repeated --named-server NAME must fail fast instead of dropping a server."""
+    with pytest.raises(SystemExit):
+        _configure_named_servers_from_cli(
+            [("fetch", "python -c pass"), ("fetch", "python -c pass2")],
+            {},
+            logging.getLogger(__name__),
+        )
+
+
+def test_distinct_named_server_names_are_all_configured() -> None:
+    """Different --named-server NAMEs each get their own server parameters."""
+    params = _configure_named_servers_from_cli(
+        [("fetch", "python -c pass"), ("other", "python -c pass2")],
+        {},
+        logging.getLogger(__name__),
+    )
+    assert set(params) == {"fetch", "other"}
+    assert params["fetch"].args == ["-c", "pass"]
+    assert params["other"].args == ["-c", "pass2"]
