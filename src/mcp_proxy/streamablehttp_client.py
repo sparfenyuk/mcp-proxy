@@ -10,7 +10,8 @@ from typing import Any, cast
 
 import anyio
 import httpx
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from anyio.abc import ObjectReceiveStream
+from anyio.streams.memory import MemoryObjectReceiveStream
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.message import SessionMessage
@@ -99,20 +100,26 @@ def _session_httpx_client_factory(
     return client
 
 
-async def _relay_upstream_stream(
-    read: MemoryObjectReceiveStream[SessionMessage | Exception],
-    send: MemoryObjectSendStream[SessionMessage | Exception],
-    observer: SessionObserver,
-) -> None:
-    """Observe public stream closure without inspecting SDK session internals."""
-    try:
-        async with send:
-            async for message in read:
-                await send.send(message)
-    except (anyio.ClosedResourceError, anyio.BrokenResourceError):
-        pass
-    finally:
-        observer.lost.set()
+class _ObservedInput(ObjectReceiveStream[SessionMessage | Exception]):
+    """Record public upstream closure without another task or SDK introspection."""
+
+    def __init__(
+        self,
+        stream: MemoryObjectReceiveStream[SessionMessage | Exception],
+        observer: SessionObserver,
+    ) -> None:
+        self.stream = stream
+        self.observer = observer
+
+    async def receive(self) -> SessionMessage | Exception:
+        try:
+            return await self.stream.receive()
+        except (anyio.EndOfStream, anyio.ClosedResourceError, anyio.BrokenResourceError):
+            self.observer.lost.set()
+            raise
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
 
 
 async def run_streamablehttp_client(
@@ -144,18 +151,15 @@ async def run_streamablehttp_client(
                     verify_ssl=verify_ssl,
                 ),
             ) as (read, write, _),
-            anyio.create_task_group() as relay_tasks,
+            ClientSession(
+                cast(
+                    "MemoryObjectReceiveStream[SessionMessage | Exception]",
+                    _ObservedInput(read, observer),
+                ),
+                write,
+            ) as session,
         ):
-            relay_send, relay_receive = anyio.create_memory_object_stream[
-                SessionMessage | Exception
-            ](0)
-            relay_tasks.start_soon(_relay_upstream_stream, read, relay_send, observer)
-            async with ClientSession(relay_receive, write) as session:
-                try:
-                    yield session
-                finally:
-                    relay_tasks.cancel_scope.cancel()
-                    await relay_receive.aclose()
+            yield session
 
     async with (
         stdio_client_lifespan() as (read_stream, write_stream),
