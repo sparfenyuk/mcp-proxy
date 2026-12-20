@@ -56,6 +56,18 @@ def _positive_timeout(value: str) -> float:
     return timeout
 
 
+_MAX_TCP_PORT: t.Final = 65535
+
+
+def _valid_port(value: str) -> int:
+    """Parse a TCP port number (0 selects a random port)."""
+    port = int(value)
+    if port < 0 or port > _MAX_TCP_PORT:
+        msg = f"port must be between 0 and {_MAX_TCP_PORT}"
+        raise argparse.ArgumentTypeError(msg)
+    return port
+
+
 def _setup_argument_parser() -> argparse.ArgumentParser:
     """Set up and return the argument parser for the MCP proxy."""
     parser = argparse.ArgumentParser(
@@ -255,7 +267,7 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
     mcp_server_group = parser.add_argument_group("SSE server options")
     mcp_server_group.add_argument(
         "--port",
-        type=int,
+        type=_valid_port,
         default=None,
         help="Port to expose an SSE server on. Default is a random port",
     )
@@ -290,7 +302,7 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
     )
     mcp_server_group.add_argument(
         "--sse-port",
-        type=int,
+        type=_valid_port,
         default=None,
         help="(deprecated) Same as --port",
     )
@@ -366,6 +378,11 @@ def _handle_sse_client_mode(
     logger.debug("Starting SSE/StreamableHTTP client and stdio server")
     headers = dict(args_parsed.headers)
     if api_access_token := os.getenv("API_ACCESS_TOKEN", None):
+        # Header names are case-insensitive: drop any spelling given with --headers so the
+        # upstream receives exactly one Authorization header.
+        headers = {
+            name: value for name, value in headers.items() if name.lower() != "authorization"
+        }
         headers["Authorization"] = f"Bearer {api_access_token}"
 
     # Collect client credentials if provided
@@ -391,7 +408,7 @@ def _handle_sse_client_mode(
         sys.exit(1)
     elif username and password:
         auth = DigestAuth(username, password) if digest else BasicAuth(username, password)
-    elif username or password or digest:
+    elif username is not None or password is not None or digest:
         logger.error("Both --username and --password are required")
         sys.exit(1)
     else:

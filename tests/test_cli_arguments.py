@@ -408,6 +408,58 @@ def test_partial_oauth2_flags_exit_without_connecting(
 
 
 @pytest.mark.parametrize(
+    "auth_flags",
+    [
+        ["--username", "user-secret"],
+        ["--password", "password-secret"],
+        ["--username", ""],
+        ["--password", ""],
+        ["--username", "", "--password", ""],
+        ["--username", "user-secret", "--password", ""],
+        ["--username", "", "--password", "password-secret"],
+        ["--digest"],
+        ["--username", "user-secret", "--digest"],
+        ["--password", "password-secret", "--digest"],
+        ["--username", "", "--digest"],
+        ["--password", "", "--digest"],
+        ["--username", "", "--password", "", "--digest"],
+        ["--username", "user-secret", "--password", "", "--digest"],
+        ["--username", "", "--password", "password-secret", "--digest"],
+    ],
+)
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_partial_or_empty_basic_auth_flags_exit_without_connecting(
+    parser: ArgumentParser,
+    auth_flags: list[str],
+    transport: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Incomplete or empty Basic/Digest flags must fail fast instead of connecting without auth."""
+
+    async def must_not_connect(*_args: t.Any, **_kwargs: t.Any) -> None:  # noqa: ANN401
+        pytest.fail("partial/empty basic auth flags must not start a client connection")
+
+    args = parser.parse_args(["--transport", transport, *auth_flags, "https://example.com/mcp"])
+    monkeypatch.setattr(cli, "run_sse_client", must_not_connect)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", must_not_connect)
+    with (
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert exc_info.value.code == 1
+    assert any(
+        record.levelno == logging.ERROR
+        and "Both --username and --password are required" in record.getMessage()
+        for record in caplog.records
+    )
+    assert "user-secret" not in caplog.text
+    assert "password-secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
     ("auth_flags", "expected_auth"),
     [
         ([], None),
@@ -489,16 +541,6 @@ def test_cli_named_server_skips_empty_and_invalid_names(
     assert "Skipping named server CLI argument" in caplog.text
 
 
-def test_duplicate_named_server_name_exits() -> None:
-    """A repeated --named-server NAME must fail fast instead of dropping a server."""
-    with pytest.raises(SystemExit):
-        _configure_named_servers_from_cli(
-            [("fetch", "python -c pass"), ("fetch", "python -c pass2")],
-            {},
-            logging.getLogger(__name__),
-        )
-
-
 @pytest.mark.parametrize("valid_name", ["server.v1", "server-good", "server_good", "café"])
 def test_cli_named_server_accepts_safe_path_segment_names(valid_name: str) -> None:
     """Keep ordinary dotted, dashed, underscored, and Unicode names valid."""
@@ -511,6 +553,92 @@ def test_cli_named_server_accepts_safe_path_segment_names(valid_name: str) -> No
     assert set(configured) == {valid_name}
     assert configured[valid_name].command == "echo"
     assert configured[valid_name].args == ["ok"]
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+@pytest.mark.parametrize(
+    ("cli_headers", "expected"),
+    [
+        ([], {"Authorization": "Bearer from-env"}),
+        (
+            [("Authorization", "Bearer from-cli")],
+            {"Authorization": "Bearer from-env"},
+        ),
+        (
+            [("authorization", "Bearer from-cli")],
+            {"Authorization": "Bearer from-env"},
+        ),
+        (
+            [("AUTHORIZATION", "Bearer from-cli"), ("X-Other", "kept")],
+            {"X-Other": "kept", "Authorization": "Bearer from-env"},
+        ),
+    ],
+)
+def test_api_access_token_replaces_authorization_header_in_any_case(
+    parser: ArgumentParser,
+    transport: str,
+    cli_headers: list[tuple[str, str]],
+    expected: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """API_ACCESS_TOKEN leaves a single Authorization header, whatever its --headers casing."""
+    monkeypatch.setenv("API_ACCESS_TOKEN", "from-env")
+    argv = ["--transport", transport, "https://example.com/mcp"]
+    for name, value in cli_headers:
+        argv = ["--headers", name, value, *argv]
+    args = parser.parse_args(argv)
+    captured: dict[str, t.Any] = {}
+
+    async def capture_run(
+        _url: str,
+        headers: dict[str, str] | None = None,
+        **_kwargs: t.Any,  # noqa: ANN401
+    ) -> None:
+        captured["headers"] = headers
+
+    monkeypatch.setattr(cli, "run_sse_client", capture_run)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", capture_run)
+    _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert captured["headers"] == expected
+
+
+@pytest.mark.parametrize("value", ["-1", "65536", "99999", "abc"])
+def test_port_rejects_out_of_range_values(parser: ArgumentParser, value: str) -> None:
+    """Ports outside 0-65535 must fail at argument parsing, not at bind time."""
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--port", value, "uvx", "mcp-server-fetch"])
+
+
+@pytest.mark.parametrize("value", ["0", "1", "8080", "65535"])
+def test_port_accepts_valid_values(parser: ArgumentParser, value: str) -> None:
+    """Ports in range, including 0 for a random port, reach the server settings."""
+    args = parser.parse_args(["--port", value, "uvx", "mcp-server-fetch"])
+    assert _create_mcp_settings(args).port == int(value)
+
+
+@pytest.mark.parametrize("value", ["-1", "65536", "99999", "abc"])
+def test_sse_port_rejects_out_of_range_values(parser: ArgumentParser, value: str) -> None:
+    """The deprecated --sse-port alias feeds the same listener port, so it is validated too."""
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--sse-port", value, "uvx", "mcp-server-fetch"])
+
+
+@pytest.mark.parametrize("value", ["0", "8080", "65535"])
+def test_sse_port_accepts_valid_values(parser: ArgumentParser, value: str) -> None:
+    """In-range --sse-port values still parse and reach the server settings."""
+    args = parser.parse_args(["--sse-port", value, "uvx", "mcp-server-fetch"])
+    assert _create_mcp_settings(args).port == int(value)
+
+
+def test_duplicate_named_server_name_exits() -> None:
+    """A repeated --named-server NAME must fail fast instead of dropping a server."""
+    with pytest.raises(SystemExit):
+        _configure_named_servers_from_cli(
+            [("fetch", "python -c pass"), ("fetch", "python -c pass2")],
+            {},
+            logging.getLogger(__name__),
+        )
 
 
 def test_distinct_named_server_names_are_all_configured() -> None:

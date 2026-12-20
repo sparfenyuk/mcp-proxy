@@ -94,6 +94,26 @@ def test_load_config_with_not_enabled_server(
     assert "not_enabled_server" not in loaded_params
 
 
+@pytest.mark.parametrize(
+    ("server_config", "loaded"),
+    [
+        ({"command": "echo", "disabled": True}, False),
+        ({"command": "echo", "enabled": True, "disabled": True}, False),
+        ({"command": "echo", "disabled": False}, True),
+    ],
+)
+def test_load_config_with_disabled_server(
+    create_temp_config_file: Callable[[dict[str, t.Any]], str],
+    server_config: dict[str, t.Any],
+    loaded: bool,
+) -> None:
+    """A server with "disabled": true, as in the README example, is skipped."""
+    tmp_config_path = create_temp_config_file({"mcpServers": {"srv": server_config}})
+    loaded_params = load_named_server_configs_from_file(tmp_config_path, {})
+
+    assert ("srv" in loaded_params) is loaded
+
+
 @pytest.mark.parametrize("servers", [None, [], "server", 42, True])
 def test_mcp_servers_must_be_an_object(
     create_temp_config_file: Callable[[dict[str, t.Any]], str], servers: object
