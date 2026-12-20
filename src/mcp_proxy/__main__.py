@@ -56,6 +56,18 @@ def _positive_timeout(value: str) -> float:
     return timeout
 
 
+_MAX_TCP_PORT: t.Final = 65535
+
+
+def _valid_port(value: str) -> int:
+    """Parse a TCP port number (0 selects a random port)."""
+    port = int(value)
+    if port < 0 or port > _MAX_TCP_PORT:
+        msg = f"port must be between 0 and {_MAX_TCP_PORT}"
+        raise argparse.ArgumentTypeError(msg)
+    return port
+
+
 def _setup_argument_parser() -> argparse.ArgumentParser:
     """Set up and return the argument parser for the MCP proxy."""
     parser = argparse.ArgumentParser(
@@ -255,7 +267,7 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
     mcp_server_group = parser.add_argument_group("SSE server options")
     mcp_server_group.add_argument(
         "--port",
-        type=int,
+        type=_valid_port,
         default=None,
         help="Port to expose an SSE server on. Default is a random port",
     )
@@ -290,7 +302,7 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
     )
     mcp_server_group.add_argument(
         "--sse-port",
-        type=int,
+        type=_valid_port,
         default=None,
         help="(deprecated) Same as --port",
     )

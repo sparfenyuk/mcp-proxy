@@ -600,3 +600,31 @@ def test_api_access_token_replaces_authorization_header_in_any_case(
     _handle_sse_client_mode(args, logging.getLogger(__name__))
 
     assert captured["headers"] == expected
+
+
+@pytest.mark.parametrize("value", ["-1", "65536", "99999", "abc"])
+def test_port_rejects_out_of_range_values(parser: ArgumentParser, value: str) -> None:
+    """Ports outside 0-65535 must fail at argument parsing, not at bind time."""
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--port", value, "uvx", "mcp-server-fetch"])
+
+
+@pytest.mark.parametrize("value", ["0", "1", "8080", "65535"])
+def test_port_accepts_valid_values(parser: ArgumentParser, value: str) -> None:
+    """Ports in range, including 0 for a random port, reach the server settings."""
+    args = parser.parse_args(["--port", value, "uvx", "mcp-server-fetch"])
+    assert _create_mcp_settings(args).port == int(value)
+
+
+@pytest.mark.parametrize("value", ["-1", "65536", "99999", "abc"])
+def test_sse_port_rejects_out_of_range_values(parser: ArgumentParser, value: str) -> None:
+    """The deprecated --sse-port alias feeds the same listener port, so it is validated too."""
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--sse-port", value, "uvx", "mcp-server-fetch"])
+
+
+@pytest.mark.parametrize("value", ["0", "8080", "65535"])
+def test_sse_port_accepts_valid_values(parser: ArgumentParser, value: str) -> None:
+    """In-range --sse-port values still parse and reach the server settings."""
+    args = parser.parse_args(["--sse-port", value, "uvx", "mcp-server-fetch"])
+    assert _create_mcp_settings(args).port == int(value)
