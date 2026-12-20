@@ -396,7 +396,7 @@ def _handle_sse_client_mode(
         sys.exit(1)
     elif username and password:
         auth = DigestAuth(username, password) if digest else BasicAuth(username, password)
-    elif username or password or digest:
+    elif username is not None or password is not None or digest:
         logger.error("Both --username and --password are required")
         sys.exit(1)
     else:

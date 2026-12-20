@@ -407,6 +407,58 @@ def test_partial_oauth2_flags_exit_without_connecting(
 
 
 @pytest.mark.parametrize(
+    "auth_flags",
+    [
+        ["--username", "user-secret"],
+        ["--password", "password-secret"],
+        ["--username", ""],
+        ["--password", ""],
+        ["--username", "", "--password", ""],
+        ["--username", "user-secret", "--password", ""],
+        ["--username", "", "--password", "password-secret"],
+        ["--digest"],
+        ["--username", "user-secret", "--digest"],
+        ["--password", "password-secret", "--digest"],
+        ["--username", "", "--digest"],
+        ["--password", "", "--digest"],
+        ["--username", "", "--password", "", "--digest"],
+        ["--username", "user-secret", "--password", "", "--digest"],
+        ["--username", "", "--password", "password-secret", "--digest"],
+    ],
+)
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_partial_or_empty_basic_auth_flags_exit_without_connecting(
+    parser: ArgumentParser,
+    auth_flags: list[str],
+    transport: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Incomplete or empty Basic/Digest flags must fail fast instead of connecting without auth."""
+
+    async def must_not_connect(*_args: t.Any, **_kwargs: t.Any) -> None:  # noqa: ANN401
+        pytest.fail("partial/empty basic auth flags must not start a client connection")
+
+    args = parser.parse_args(["--transport", transport, *auth_flags, "https://example.com/mcp"])
+    monkeypatch.setattr(cli, "run_sse_client", must_not_connect)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", must_not_connect)
+    with (
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert exc_info.value.code == 1
+    assert any(
+        record.levelno == logging.ERROR
+        and "Both --username and --password are required" in record.getMessage()
+        for record in caplog.records
+    )
+    assert "user-secret" not in caplog.text
+    assert "password-secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
     ("auth_flags", "expected_auth"),
     [
         ([], None),
