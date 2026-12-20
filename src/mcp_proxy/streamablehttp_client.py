@@ -10,8 +10,11 @@ from typing import Any, cast
 
 import anyio
 import httpx
+from anyio.abc import ObjectReceiveStream
+from anyio.streams.memory import MemoryObjectReceiveStream
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.shared.message import SessionMessage
 
 from .httpx_client import custom_httpx_client
 from .proxy_server import create_proxy_server
@@ -97,6 +100,28 @@ def _session_httpx_client_factory(
     return client
 
 
+class _ObservedInput(ObjectReceiveStream[SessionMessage | Exception]):
+    """Record public upstream closure without another task or SDK introspection."""
+
+    def __init__(
+        self,
+        stream: MemoryObjectReceiveStream[SessionMessage | Exception],
+        observer: SessionObserver,
+    ) -> None:
+        self.stream = stream
+        self.observer = observer
+
+    async def receive(self) -> SessionMessage | Exception:
+        try:
+            return await self.stream.receive()
+        except (anyio.EndOfStream, anyio.ClosedResourceError, anyio.BrokenResourceError):
+            self.observer.lost.set()
+            raise
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
 async def run_streamablehttp_client(
     url: str,
     headers: dict[str, Any] | None = None,
@@ -126,7 +151,13 @@ async def run_streamablehttp_client(
                     verify_ssl=verify_ssl,
                 ),
             ) as (read, write, _),
-            ClientSession(read, write) as session,
+            ClientSession(
+                cast(
+                    "MemoryObjectReceiveStream[SessionMessage | Exception]",
+                    _ObservedInput(read, observer),
+                ),
+                write,
+            ) as session,
         ):
             yield session
 

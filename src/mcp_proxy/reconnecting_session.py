@@ -216,6 +216,9 @@ class ReconnectingClientSession:
             if connection.session is None:
                 raise RuntimeError(_NOT_CONNECTED)
             return await getattr(connection.session, name)(*args, **kwargs)
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+            connection.observer.lost.set()
+            raise
         finally:
             with anyio.CancelScope(shield=True):
                 await self._release(connection)
