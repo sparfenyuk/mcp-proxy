@@ -158,7 +158,8 @@ def load_named_server_configs_from_file(
                 config_file_path,
             )
             continue
-        if not server_config.get("enabled", True):  # Default to True if 'enabled' is not present
+        # Default to enabled; "disabled" is the field some MCP client configs use.
+        if not server_config.get("enabled", True) or server_config.get("disabled") is True:
             logger.info("Named server '%s' from config is not enabled. Skipping.", name)
             continue
 
