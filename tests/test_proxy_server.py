@@ -1060,3 +1060,21 @@ async def test_call_tool_progress_forwarding_without_token(
 
         # Our optimization in proxy_server.py ensures that when no progressToken
         # is present, no progress_callback is created, avoiding unnecessary overhead.
+
+
+async def test_proxy_reports_exception_type_when_tool_error_has_no_message() -> None:
+    """Closed-stream failures must return useful text instead of a blank tool error."""
+    remote = AsyncMock(spec=ClientSession)
+    remote.initialize.return_value = types.InitializeResult(
+        protocolVersion=types.LATEST_PROTOCOL_VERSION,
+        capabilities=types.ServerCapabilities(tools=types.ToolsCapability()),
+        serverInfo=types.Implementation(name="upstream", version="1"),
+    )
+    remote.call_tool.side_effect = RuntimeError()
+    server = await create_proxy_server(remote)
+    handler = server.request_handlers[types.CallToolRequest]
+    result = await handler(
+        types.CallToolRequest(params=types.CallToolRequestParams(name="tool", arguments={})),
+    )
+    assert result.root.isError
+    assert result.root.content[0].text == "RuntimeError"

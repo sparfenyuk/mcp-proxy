@@ -29,27 +29,6 @@ _STATEFUL_METHODS = frozenset({"subscribe_resource", "unsubscribe_resource", "se
 _PROGRESS_METHOD = "send_progress_notification"
 
 
-def _is_stream_closed(stream: object, *, peer_attr: str) -> bool:
-    """Return True if an anyio memory stream or its opposite end is closed."""
-    if stream is None:
-        return False
-    if getattr(stream, "_closed", False):
-        return True
-    state = getattr(stream, "_state", None)
-    return state is not None and getattr(state, peer_attr, None) == 0
-
-
-def _is_transport_closed(session: ClientSession) -> bool:
-    """Return True when the SDK session's underlying memory streams have closed."""
-    return _is_stream_closed(
-        getattr(session, "_write_stream", None),
-        peer_attr="open_receive_channels",
-    ) or _is_stream_closed(
-        getattr(session, "_read_stream", None),
-        peer_attr="open_send_channels",
-    )
-
-
 class SessionObserver:
     """Mark an established generation lost only after its own POST returns 404."""
 
@@ -259,8 +238,6 @@ class ReconnectingClientSession:
             connection = self._connection
             if connection is None:
                 raise RuntimeError(_NOT_CONNECTED)
-            if connection.session is not None and _is_transport_closed(connection.session):
-                connection.observer.lost.set()
             if connection.observer.lost.is_set():
                 if self._stateful_operations_used:
                     self._permanent_error = _STATE_LOST

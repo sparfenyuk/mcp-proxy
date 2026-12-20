@@ -10,8 +10,10 @@ from typing import Any, cast
 
 import anyio
 import httpx
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.shared.message import SessionMessage
 
 from .httpx_client import custom_httpx_client
 from .proxy_server import create_proxy_server
@@ -97,6 +99,22 @@ def _session_httpx_client_factory(
     return client
 
 
+async def _relay_upstream_stream(
+    read: MemoryObjectReceiveStream[SessionMessage | Exception],
+    send: MemoryObjectSendStream[SessionMessage | Exception],
+    observer: SessionObserver,
+) -> None:
+    """Observe public stream closure without inspecting SDK session internals."""
+    try:
+        async with send:
+            async for message in read:
+                await send.send(message)
+    except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+        pass
+    finally:
+        observer.lost.set()
+
+
 async def run_streamablehttp_client(
     url: str,
     headers: dict[str, Any] | None = None,
@@ -126,9 +144,18 @@ async def run_streamablehttp_client(
                     verify_ssl=verify_ssl,
                 ),
             ) as (read, write, _),
-            ClientSession(read, write) as session,
+            anyio.create_task_group() as relay_tasks,
         ):
-            yield session
+            relay_send, relay_receive = anyio.create_memory_object_stream[
+                SessionMessage | Exception
+            ](0)
+            relay_tasks.start_soon(_relay_upstream_stream, read, relay_send, observer)
+            async with ClientSession(relay_receive, write) as session:
+                try:
+                    yield session
+                finally:
+                    relay_tasks.cancel_scope.cancel()
+                    await relay_receive.aclose()
 
     async with (
         stdio_client_lifespan() as (read_stream, write_stream),

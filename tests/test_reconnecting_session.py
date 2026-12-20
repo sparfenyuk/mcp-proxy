@@ -1565,3 +1565,21 @@ if __name__ == "__main__" and "--system-exit-child" in sys.argv:
         sys.stdout.write(f"SYSTEM_EXIT_PROPAGATED:{exc.code}\n")
         sys.stdout.flush()
         raise
+
+
+@pytest.mark.parametrize("error_type", [anyio.ClosedResourceError, anyio.BrokenResourceError])
+async def test_stream_error_does_not_replay_call_and_next_call_recovers(
+    error_type: type[Exception],
+) -> None:
+    """A possibly executed operation fails once; only a later request reconnects."""
+    upstream = FakeUpstream(scripts=[{"call_tool": [error_type()]}])
+    async with open_wrapper(upstream.connect) as wrapper:
+        with pytest.raises(error_type):
+            await wrapper.call_tool("first", {})
+        assert upstream.effects == ONE_CONNECT
+        assert upstream.connects == ONE_CONNECT
+        assert await wrapper.call_tool("second", {}) == OK
+        assert upstream.effects == TWO_EFFECTS
+        assert upstream.connects == TWO_CONNECTS
+        assert [args[0] for _, args, _ in upstream.sessions[0].calls] == ["first"]
+        assert [args[0] for _, args, _ in upstream.sessions[1].calls] == ["second"]
