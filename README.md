@@ -104,6 +104,25 @@ For Claude Desktop, the configuration entry can look like this:
 }
 ```
 
+For a public zero-auth Streamable HTTP endpoint (such as [Health Vietnam](https://github.com/healthvietnam/healthvietnam.com), exposing 12 read-only, non-diagnostic medical guide and clinical calculator tools), pass `--transport=streamablehttp` and a standard `User-Agent` header without an API token:
+
+```json
+{
+  "mcpServers": {
+    "healthvietnam": {
+      "command": "mcp-proxy",
+      "args": [
+        "--transport=streamablehttp",
+        "-H",
+        "User-Agent",
+        "mcp-proxy/1.0",
+        "https://healthvietnam.com/mcp"
+      ]
+    }
+  }
+}
+```
+
 Closing the client's stdin disconnects the remote session and cancels connection setup, initialization, and active
 requests. Queued input is abandoned. Each input frame is limited to 4 MiB of UTF-8 wire payload bytes, excluding
 CR/LF delimiters. At most 4 MiB and 128 frames may be admitted but not yet consumed; empty and malformed frames count
