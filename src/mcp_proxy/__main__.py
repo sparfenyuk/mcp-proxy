@@ -306,8 +306,8 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
         help=(
             "Return a single buffered JSON body from the streamable HTTP endpoint instead "
             "of an SSE stream. Default is True. Use --no-json-response to keep the response "
-            "stream open, which is required for a proxied server to deliver progress "
-            "notifications, or any other server-initiated message, during a tool call."
+            "stream open, which is what lets a proxied server send progress notifications, "
+            "or ask the connected client for an elicitation, during a tool call."
         ),
         default=True,
     )

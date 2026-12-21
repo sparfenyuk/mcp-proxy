@@ -3,10 +3,13 @@
 This server is created independent of any transport mechanism.
 """
 
+import contextlib
 import json
 import logging
+import os
 import typing as t
 
+import anyio
 from mcp import server, types
 from mcp.client.session import ClientSession
 from mcp.server.lowlevel.server import request_ctx
@@ -18,6 +21,101 @@ logger = logging.getLogger(__name__)
 _ResultT = t.TypeVar(
     "_ResultT", types.GetPromptResult, types.ReadResourceResult, types.CompleteResult
 )
+
+# A human has to read an elicitation prompt, so this is generous. It must still be
+# finite: a client that never answers would otherwise leave the tool call hanging
+# forever rather than failing.
+ELICITATION_TIMEOUT = float(os.environ.get("MCP_PROXY_ELICITATION_TIMEOUT", "300"))
+
+
+class ElicitationRouter:
+    """Relay an elicitation from a proxied server out to the connected client.
+
+    An `elicitation/create` from the proxied server is a fresh request on its own
+    session and carries no reference to the tool call that triggered it, so there is
+    nothing to correlate on. The only unambiguous case is exactly one tool call in
+    flight on this backend; with none or with several, routing would mean guessing
+    which caller to ask, so this fails closed instead.
+
+    It fails closed rather than declining. A decline means a human said no, and
+    reporting a transport gap that way would let a tool that could not ask look
+    exactly like one that was refused.
+
+    Use one instance per proxied server: pass it as `ClientSession`'s
+    `elicitation_callback`, and to `create_proxy_server`, which records the tool
+    calls in flight on it.
+    """
+
+    def __init__(self, timeout: float = ELICITATION_TIMEOUT) -> None:
+        """Build a router that waits `timeout` seconds for each client answer."""
+        self._timeout = timeout
+        self._inflight: list[t.Any] = []
+
+    @contextlib.contextmanager
+    def track(self, ctx: t.Any) -> t.Iterator[None]:  # noqa: ANN401
+        """Record one server request context for as long as its tool call runs."""
+        self._inflight.append(ctx)
+        try:
+            yield
+        finally:
+            self._inflight.remove(ctx)
+
+    async def __call__(
+        self,
+        context: t.Any,  # noqa: ANN401, ARG002
+        params: types.ElicitRequestParams,
+    ) -> types.ElicitResult | types.ErrorData:
+        """Forward one elicitation, or report why it could not be forwarded."""
+        if len(self._inflight) != 1:
+            return types.ErrorData(
+                code=types.INTERNAL_ERROR,
+                message=(
+                    "elicitation could not be routed: "
+                    f"{len(self._inflight)} tool calls in flight, expected exactly one"
+                ),
+            )
+        ctx = self._inflight[0]
+        related = str(ctx.request_id)
+        logger.info("Forwarding elicitation to the client, related request %s", related)
+        try:
+            with anyio.fail_after(self._timeout):
+                if isinstance(params, types.ElicitRequestFormParams):
+                    schema = params.requestedSchema
+                    if hasattr(schema, "model_dump"):
+                        schema = schema.model_dump(by_alias=True, exclude_none=True)
+                    form_result: types.ElicitResult = await ctx.session.elicit_form(
+                        message=params.message,
+                        requestedSchema=schema,
+                        related_request_id=related,
+                    )
+                    return form_result
+                if isinstance(params, types.ElicitRequestURLParams):
+                    url_result: types.ElicitResult = await ctx.session.elicit_url(
+                        message=params.message,
+                        url=params.url,
+                        elicitation_id=params.elicitationId,
+                        related_request_id=related,
+                    )
+                    return url_result
+        except TimeoutError:
+            logger.warning("Elicitation timed out waiting for the client to respond")
+            return types.ErrorData(
+                code=types.INTERNAL_ERROR,
+                message="elicitation timed out waiting for the client to respond",
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Most likely the connected client never declared the elicitation capability.
+            logger.warning("Elicitation could not be delivered to the client: %s", exc)
+            return types.ErrorData(
+                code=types.INTERNAL_ERROR,
+                message=f"elicitation could not be delivered to the client: {exc}",
+            )
+        # Unreachable against today's two-member union, kept so a mode added by a
+        # later SDK is reported rather than returning None.
+        return types.ErrorData(  # type: ignore[unreachable]
+            code=types.INVALID_PARAMS,
+            message=f"unsupported elicitation mode: {type(params).__name__}",
+        )
 
 
 def _with_structured_content_text(result: types.CallToolResult) -> types.CallToolResult:
@@ -82,7 +180,11 @@ async def _forward_request(
     return types.ServerResult(result)
 
 
-async def create_proxy_server(remote_app: ClientSession) -> server.Server[object]:  # noqa: C901, PLR0915
+async def create_proxy_server(  # noqa: C901, PLR0915
+    remote_app: ClientSession,
+    *,
+    elicitation_router: ElicitationRouter | None = None,
+) -> server.Server[object]:
     """Create a server instance from a remote app."""
     logger.debug("Sending initialization request to remote MCP server...")
     response = await remote_app.initialize()
@@ -178,12 +280,20 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
                 # Only set up progress forwarding if progressToken is present
                 progress_token = meta_dict.get("progressToken") if meta_dict else None
 
-                result = await remote_app.call_tool(
-                    req.params.name,
-                    (req.params.arguments or {}),
-                    meta=meta_dict,
-                    progress_callback=_progress_forwarder(progress_token),
-                )
+                # Elicitation can arrive on any call, not only on one that asked for
+                # progress, so this needs its own context. Absent (a direct call with
+                # no server request in scope) just means there is nobody to ask.
+                tracked: t.ContextManager[None] = contextlib.nullcontext()
+                elicit_ctx = request_ctx.get(None)
+                if elicitation_router is not None and elicit_ctx is not None:
+                    tracked = elicitation_router.track(elicit_ctx)
+                with tracked:
+                    result = await remote_app.call_tool(
+                        req.params.name,
+                        (req.params.arguments or {}),
+                        meta=meta_dict,
+                        progress_callback=_progress_forwarder(progress_token),
+                    )
                 return types.ServerResult(_with_structured_content_text(result))
             except McpError:
                 raise
