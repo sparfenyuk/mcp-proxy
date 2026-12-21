@@ -1106,6 +1106,7 @@ async def test_run_mcp_server_with_default_server(
         mock_create_routes.assert_called_once_with(
             mock_proxy,
             stateless_instance=mock_settings.stateless,
+            json_response=mock_settings.json_response,
         )
         mock_logger.info.assert_any_call(
             "Setting up default server: %s %s",
@@ -1352,6 +1353,7 @@ async def test_run_mcp_server_stateless_mode(
         mock_create_routes.assert_called_once_with(
             mock_proxy,
             stateless_instance=True,
+            json_response=stateless_settings.json_response,
         )
 
 
@@ -2867,3 +2869,29 @@ async def test_cli_bearer_auth_covers_sse_and_streamable_http_without_forwarding
         await _stop_stdio_proxy(process)
 
     assert calls_file.read_text().splitlines() == ["streamable café ☕", "sse naïve résumé"]
+
+
+@pytest.mark.parametrize("json_response", [True, False])
+def test_create_single_instance_routes_honours_json_response(
+    json_response: bool,
+) -> None:
+    """The session manager is built with the requested response mode.
+
+    With json_response=True the POST returns one buffered body, so a proxied
+    server has no open stream on which to deliver progress notifications, or any
+    other server-initiated message, during a tool call.
+    """
+    mcp_server: Server[object, t.Any] = Server("TestServer")
+    _routes, http_manager = create_single_instance_routes(
+        mcp_server,
+        stateless_instance=False,
+        json_response=json_response,
+    )
+    assert http_manager.json_response is json_response
+
+
+def test_create_single_instance_routes_json_response_defaults_true() -> None:
+    """Omitting json_response preserves the previous hardcoded behaviour."""
+    mcp_server: Server[object, t.Any] = Server("TestServer")
+    _routes, http_manager = create_single_instance_routes(mcp_server, stateless_instance=False)
+    assert http_manager.json_response is True

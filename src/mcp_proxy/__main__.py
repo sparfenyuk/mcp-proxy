@@ -301,6 +301,17 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
         default=False,
     )
     mcp_server_group.add_argument(
+        "--json-response",
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "Return a single buffered JSON body from the streamable HTTP endpoint instead "
+            "of an SSE stream. Default is True. Use --no-json-response to keep the response "
+            "stream open, which is required for a proxied server to deliver progress "
+            "notifications, or any other server-initiated message, during a tool call."
+        ),
+        default=True,
+    )
+    mcp_server_group.add_argument(
         "--sse-port",
         type=_valid_port,
         default=None,
@@ -560,6 +571,7 @@ def _create_mcp_settings(args_parsed: argparse.Namespace) -> MCPServerSettings:
         bind_host=bind_host if bind_host is not None else "127.0.0.1",
         port=port if port is not None else 0,
         stateless=args_parsed.stateless,
+        json_response=args_parsed.json_response,
         initialization_timeout=args_parsed.initialization_timeout,
         allow_origins=args_parsed.allow_origin if len(args_parsed.allow_origin) > 0 else None,
         allowed_hosts=args_parsed.allowed_host,

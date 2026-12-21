@@ -174,6 +174,7 @@ Arguments
 | `--expose-header`                    | No                         | Headers added to `Access-Control-Expose-Headers`. Can be used multiple times. Defaults to `mcp-session-id`. | --expose-header Custom-Header              |
 | `--initialization-timeout SECONDS`   | No                         | Deadline for each stdio server initialization; default is unlimited. Cleanup may take additional time. | --initialization-timeout 30                 |
 | `--stateless`                        | No                         | Enable stateless mode for streamable http transports. Default is False                        | --no-stateless                              |
+| `--json-response`                    | No                         | Return one buffered JSON body from the streamable HTTP endpoint instead of an SSE stream. Default is True. | --no-json-response                          |
 | `--named-server NAME COMMAND_STRING` | No                         | Defines a named stdio server.                                                                 | --named-server fetch 'uvx mcp-server-fetch' |
 | `--named-server-config FILE_PATH`    | No                         | Path to a JSON file defining named stdio servers.                                             | --named-server-config /path/to/servers.json |
 | `--sse-port` (deprecated)            | No                         | Alias for `--port`; overridden when `--port` is supplied.                                    | —                                           |
@@ -446,7 +447,8 @@ usage: mcp-proxy [-h] [--version] [-H KEY VALUE]
                  [--log-level LEVEL] [--debug | --no-debug]
                  [--named-server NAME COMMAND_STRING]
                  [--named-server-config FILE_PATH] [--port PORT] [--host HOST]
-                 [--stateless | --no-stateless] [--sse-port SSE_PORT]
+                 [--stateless | --no-stateless]
+                 [--json-response | --no-json-response] [--sse-port SSE_PORT]
                  [--sse-host SSE_HOST]
                  [--allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]]
                  [--allowed-host HOST]
@@ -500,6 +502,11 @@ SSE server options:
                         A timeout fails proxy startup and does not limit tool calls. Cleanup may take additional time.
   --stateless, --no-stateless
                         Enable stateless mode for streamable http transports. Default is False
+  --json-response, --no-json-response
+                        Return a single buffered JSON body from the streamable HTTP endpoint instead of an SSE stream.
+                        Default is True. Use --no-json-response to keep the response stream open, which is required for a
+                        proxied server to deliver progress notifications, or any other server-initiated message, during a
+                        tool call.
   --sse-port SSE_PORT   (deprecated) Same as --port
   --sse-host SSE_HOST   (deprecated) Same as --host
   --allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]

@@ -651,3 +651,17 @@ def test_distinct_named_server_names_are_all_configured() -> None:
     assert set(params) == {"fetch", "other"}
     assert params["fetch"].args == ["-c", "pass"]
     assert params["other"].args == ["-c", "pass2"]
+
+
+def test_create_mcp_settings_json_response_defaults_true(parser: ArgumentParser) -> None:
+    """_create_mcp_settings keeps the buffered JSON response by default."""
+    args = parser.parse_args(["uvx", "mcp-server-fetch", "--port", "8080"])
+    settings = _create_mcp_settings(args)
+    assert settings.json_response is True
+
+
+def test_create_mcp_settings_no_json_response(parser: ArgumentParser) -> None:
+    """--no-json-response leaves the streamable HTTP response as an SSE stream."""
+    args = parser.parse_args(["uvx", "mcp-server-fetch", "--port", "8080", "--no-json-response"])
+    settings = _create_mcp_settings(args)
+    assert settings.json_response is False
