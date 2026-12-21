@@ -42,6 +42,7 @@ from mcp_proxy.mcp_server import (
     create_single_instance_routes,
     run_mcp_server,
 )
+from mcp_proxy.proxy_server import ElicitationRouter
 
 _LOGGING_STDIO_SERVER = """
 import asyncio
@@ -1102,7 +1103,7 @@ async def test_run_mcp_server_with_default_server(
 
         # Verify calls
         mock_stdio_client.assert_called_once_with(mock_stdio_params)
-        mock_create_proxy.assert_called_once_with(mock_session)
+        mock_create_proxy.assert_called_once_with(mock_session, elicitation_router=None)
         mock_create_routes.assert_called_once_with(
             mock_proxy,
             stateless_instance=mock_settings.stateless,
@@ -1355,6 +1356,48 @@ async def test_run_mcp_server_stateless_mode(
             stateless_instance=True,
             json_response=stateless_settings.json_response,
         )
+
+
+async def test_run_mcp_server_wires_elicitation_when_the_stream_stays_open(
+    mock_stdio_params: StdioServerParameters,
+) -> None:
+    """--no-json-response is what makes a mid-tool-call request deliverable.
+
+    With the buffered JSON body there is no open stream to carry one, so the proxy
+    must not advertise elicitation to the proxied server; see the default-server test
+    above, which asserts the None.
+    """
+    streaming_settings = MCPServerSettings(
+        bind_host="127.0.0.1",
+        port=8080,
+        stateless=False,
+        json_response=False,
+    )
+
+    with (
+        patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
+        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
+        patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
+        patch("uvicorn.Server") as mock_uvicorn_server,
+    ):
+        mock_stdio_context, mock_session_context, _, mock_http_manager, mock_routes = (
+            setup_async_context_mocks()
+        )
+        mock_stdio_client.return_value = mock_stdio_context
+        mock_client_session.return_value = mock_session_context
+
+        mock_proxy = AsyncMock()
+        mock_create_proxy.return_value = mock_proxy
+        mock_create_routes.return_value = (mock_routes, mock_http_manager)
+        mock_uvicorn_server.return_value = AsyncMock()
+
+        await run_mcp_server(streaming_settings, mock_stdio_params, {})
+
+        router = mock_create_proxy.call_args.kwargs["elicitation_router"]
+        assert isinstance(router, ElicitationRouter)
+        # The same router has to reach both ends, or nothing records what is in flight.
+        assert mock_client_session.call_args.kwargs["elicitation_callback"] is router
 
 
 async def test_run_mcp_server_uvicorn_config(

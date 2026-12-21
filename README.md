@@ -209,6 +209,24 @@ mcp-proxy --port=8080 --named-server-config ./servers.json
 mcp-proxy --port=8080 --allow-origin='*' --expose-header Custom-Header uvx mcp-server-fetch
 ```
 
+### 2.3 Elicitation forwarding
+
+With `--no-json-response`, the proxy forwards an `elicitation/create` from a proxied
+server out to the connected client, so a server can ask for human approval before it
+acts. It is tied to that flag rather than to one of its own: with the default buffered
+JSON body there is no open stream for a request made during a tool call, so advertising
+elicitation to the proxied server would turn its non-interactive fallback into a hang.
+
+An elicitation arrives as a fresh request on the proxied server's own session and
+carries no reference to the tool call that triggered it, so the proxy routes one only
+while exactly one tool call is in flight on that server. With none, or with several, it
+returns an error rather than guessing which caller to ask. The error is deliberate: a
+decline means a human said no, and reporting a transport gap that way would let a tool
+that could not ask look exactly like one that was refused.
+
+`MCP_PROXY_ELICITATION_TIMEOUT` bounds the wait for an answer, in seconds, and defaults
+to 300. A client that never answers fails the tool call instead of pinning it open.
+
 ## Named Servers
 
 - `NAME` is used in the URL path `/servers/NAME/`.
@@ -504,9 +522,9 @@ SSE server options:
                         Enable stateless mode for streamable http transports. Default is False
   --json-response, --no-json-response
                         Return a single buffered JSON body from the streamable HTTP endpoint instead of an SSE stream.
-                        Default is True. Use --no-json-response to keep the response stream open, which is required for a
-                        proxied server to deliver progress notifications, or any other server-initiated message, during a
-                        tool call.
+                        Default is True. Use --no-json-response to keep the response stream open, which is what lets a
+                        proxied server send progress notifications, or ask the connected client for an elicitation,
+                        during a tool call.
   --sse-port SSE_PORT   (deprecated) Same as --port
   --sse-host SSE_HOST   (deprecated) Same as --host
   --allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]
