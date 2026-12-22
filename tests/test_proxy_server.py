@@ -889,6 +889,90 @@ async def test_call_tool_with_meta_parameter(
         tool_callback.reset_mock()
 
 
+_REQUEST_META = types.RequestParams.Meta.model_validate({"trace": "abc"})
+_PROMPT_REF = types.PromptReference(type="ref/prompt", name="prompt")
+
+
+@pytest.mark.parametrize("with_progress", [True, False])
+@pytest.mark.parametrize(
+    ("request_", "result"),
+    [
+        (
+            types.GetPromptRequest(
+                params=types.GetPromptRequestParams(
+                    name="prompt", arguments={"a": "b"}, _meta=_REQUEST_META
+                ),
+            ),
+            types.GetPromptResult(messages=[]),
+        ),
+        (
+            types.ReadResourceRequest(
+                params=types.ReadResourceRequestParams(
+                    uri=AnyUrl("memo://note"), _meta=_REQUEST_META
+                ),
+            ),
+            types.ReadResourceResult(contents=[]),
+        ),
+        (
+            types.CompleteRequest(
+                params=types.CompleteRequestParams(
+                    ref=_PROMPT_REF,
+                    argument=types.CompletionArgument(name="a", value="b"),
+                    _meta=_REQUEST_META,
+                ),
+            ),
+            types.CompleteResult(completion=types.Completion(values=["b"])),
+        ),
+    ],
+    ids=["prompts/get", "resources/read", "completion/complete"],
+)
+async def test_request_meta_and_progress_are_forwarded(
+    session_generator: SessionContextManager,
+    server: Server[object],
+    request_: types.GetPromptRequest | types.ReadResourceRequest | types.CompleteRequest,
+    result: types.GetPromptResult | types.ReadResourceResult | types.CompleteResult,
+    with_progress: bool,
+) -> None:
+    """Requests other than tool calls also keep their _meta and progress notifications."""
+    received: list[types.ClientRequestType] = []
+
+    async def handler(req: types.ClientRequestType) -> types.ServerResult:
+        received.append(req)
+        context = server.request_context
+        if context.meta is not None and context.meta.progressToken is not None:
+            await context.session.send_progress_notification(
+                context.meta.progressToken, 1, 2, "half"
+            )
+        return types.ServerResult(result)
+
+    # The list handlers make the server advertise its prompts and resources capabilities.
+    server.request_handlers[types.ListPromptsRequest] = handler
+    server.request_handlers[types.ListResourcesRequest] = handler
+    server.request_handlers[type(request_)] = handler
+    progress_callback = AsyncMock()
+
+    async with session_generator(server) as session:
+        await session.initialize()
+        response = await session.send_request(
+            types.ClientRequest(request_),
+            type(result),
+            progress_callback=progress_callback if with_progress else None,
+        )
+
+    assert response == result
+    assert len(received) == 1
+    received_params = received[0].params
+    assert received_params is not None
+    assert received_params.meta is not None
+    assert received_params.meta.model_extra == {"trace": "abc"}
+    assert (received_params.meta.progressToken is not None) == with_progress
+    assert received_params.model_dump(exclude={"meta"}) == request_.params.model_dump(
+        exclude={"meta"}
+    )
+    if with_progress:
+        progress_callback.assert_awaited_once_with(1.0, 2.0, "half")
+
+
 @pytest.mark.parametrize("tool_callback", [AsyncMock()])
 async def test_call_tool_without_meta_parameter(
     session_generator: SessionContextManager,
