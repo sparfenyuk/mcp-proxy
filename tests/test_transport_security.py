@@ -606,7 +606,7 @@ async def test_sdk_body_limit_rejects_declared_and_streamed_oversize_requests(
     monkeypatch: pytest.MonkeyPatch,
     stateless: bool,
 ) -> None:
-    """SDK 1.30 bounds both POST transports for default/named stateful/stateless routes."""
+    """The SDK bounds both POST transports for default/named stateful/stateless routes."""
     results: dict[str, tuple[list[dict[str, Any]], int]] = {}
     payload = b"x" * (4 * 1024 * 1024 + 1)
 

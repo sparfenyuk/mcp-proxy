@@ -5,15 +5,14 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from functools import partial
 from typing import Any, cast
 
 import anyio
-import httpx
+import httpx2
 from anyio.abc import ObjectReceiveStream
 from anyio.streams.memory import MemoryObjectReceiveStream
 from mcp.client.session import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import SessionMessage
 
 from .httpx_client import custom_httpx_client
@@ -29,10 +28,10 @@ SESSION_TERMINATION_TIMEOUT_SECONDS = 5.0
 _SESSION_TERMINATION_DEADLINE_EXTENSION = "mcp_proxy.session_termination_deadline"
 
 
-class _SessionTerminationAsyncClient(httpx.AsyncClient):
+class _SessionTerminationAsyncClient(httpx2.AsyncClient):
     """Bound the reverse-client session DELETE through response-body reading."""
 
-    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:  # noqa: ANN401
+    async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401
         if request.method.upper() != "DELETE":
             return await super().send(request, **kwargs)
 
@@ -40,12 +39,12 @@ class _SessionTerminationAsyncClient(httpx.AsyncClient):
         if deadline is None:
             deadline = anyio.current_time() + SESSION_TERMINATION_TIMEOUT_SECONDS
             request.extensions[_SESSION_TERMINATION_DEADLINE_EXTENSION] = deadline
-        response: httpx.Response | None = None
+        response: httpx2.Response | None = None
         try:
-            with anyio.fail_after(max(0.0, deadline - anyio.current_time())):
+            with anyio.fail_after(max(0.0, deadline - anyio.current_time())) as timeout_scope:
                 response = await super().send(request, **kwargs)
                 await response.aread()
-        except BaseException:
+        except BaseException as exc:
             if response is not None:
                 cleanup_grace_seconds = 1
                 try:
@@ -62,16 +61,19 @@ class _SessionTerminationAsyncClient(httpx.AsyncClient):
                 else:
                     if cleanup_scope.cancel_called:
                         logger.warning("Response cleanup exceeded the reverse-client DELETE grace")
+            # httpx2 closes the response on cancellation, so its cleanup error can surface here.
+            if timeout_scope.cancel_called and isinstance(exc, Exception):
+                raise TimeoutError from None
             raise
         return response
 
 
 def _termination_bounded_httpx_client(
     headers: dict[str, str] | None = None,
-    timeout: httpx.Timeout | None = None,
-    auth: httpx.Auth | None = None,
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
     verify_ssl: bool | str | None = None,
-) -> httpx.AsyncClient:
+) -> httpx2.AsyncClient:
     """Use the shared client configuration with reverse-only DELETE behavior."""
     return custom_httpx_client(
         headers=headers,
@@ -85,10 +87,10 @@ def _termination_bounded_httpx_client(
 def _session_httpx_client_factory(
     observer: SessionObserver,
     headers: dict[str, str] | None = None,
-    timeout: httpx.Timeout | None = None,
-    auth: httpx.Auth | None = None,
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
     verify_ssl: bool | str | None = None,
-) -> httpx.AsyncClient:
+) -> httpx2.AsyncClient:
     """Add one generation observer while retaining the shared client setup."""
     client = _termination_bounded_httpx_client(
         headers=headers,
@@ -125,7 +127,7 @@ class _ObservedInput(ObjectReceiveStream[SessionMessage | Exception]):
 async def run_streamablehttp_client(
     url: str,
     headers: dict[str, Any] | None = None,
-    auth: httpx.Auth | None = None,
+    auth: httpx2.Auth | None = None,
     verify_ssl: bool | str | None = None,
 ) -> None:
     """Run the StreamableHTTP client.
@@ -141,20 +143,21 @@ async def run_streamablehttp_client(
     @asynccontextmanager
     async def connect(observer: SessionObserver) -> AsyncIterator[ClientSession]:
         async with (
-            streamablehttp_client(
-                url=url,
+            _session_httpx_client_factory(
+                observer,
                 headers=headers,
                 auth=auth,
-                httpx_client_factory=partial(
-                    _session_httpx_client_factory,
-                    observer,
-                    verify_ssl=verify_ssl,
-                ),
-            ) as (read, write, _),
+                verify_ssl=verify_ssl,
+            ) as http_client,
+            streamable_http_client(
+                url,
+                http_client=http_client,
+                max_sse_event_size=None,
+            ) as (read, write),
             ClientSession(
                 cast(
                     "MemoryObjectReceiveStream[SessionMessage | Exception]",
-                    _ObservedInput(read, observer),
+                    _ObservedInput(cast("Any", read), observer),
                 ),
                 write,
             ) as session,

@@ -33,9 +33,7 @@ async def test_observed_input_preserves_messages_and_ordinary_errors_until_eof()
     """Forward frames unchanged; a parsing error is not itself transport loss."""
     send, read = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     observer = SessionObserver()
-    message = SessionMessage(
-        types.JSONRPCMessage(types.JSONRPCResponse(jsonrpc="2.0", id=1, result={}))
-    )
+    message = SessionMessage(types.JSONRPCResponse(jsonrpc="2.0", id=1, result={}))
     async with send, _ObservedInput(read, observer) as observed:
         for frame in [message, ValueError("bad frame")]:
             await send.send(frame)

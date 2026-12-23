@@ -37,6 +37,11 @@ data. This lets clients handle errors such as URL elicitation required (`-32042`
 without losing the authorization URL. Ordinary tool execution failures remain
 `isError` tool results. The proxy does not retry failed tool calls.
 
+The proxy uses version 2 of the MCP Python SDK, which validates messages against the MCP specification. Fields outside
+the specification are dropped (use `_meta` for custom data), and a server that lists a tool with an invalid schema gets
+an error for the whole list. The proxy connects to servers with the `initialize` handshake; its own clients can use
+either the handshake or protocol version 2026-07-28.
+
 ## 1. stdio to SSE/StreamableHTTP
 
 Run a proxy server from stdio that connects to a remote SSE server.
@@ -58,7 +63,9 @@ graph LR
 
 This mode requires providing the URL of the MCP Server's SSE endpoint as the program’s first argument. If the server uses Streamable HTTP transport, make sure to enforce it on the `mcp-proxy` side by passing `--transport=streamablehttp`.
 
-When the proxy is a **Streamable HTTP client**, it bounds the final MCP session-termination `DELETE` request, including reading its response body, to five seconds. After cancellation or timeout, closing a received response gets a shielded, cooperative grace of up to one second; cleanup code that ignores cancellation can take longer. Graceful CLI teardown after SIGINT requires Python 3.11+; on Python 3.10, SIGINT may interrupt the event loop before the final `DELETE` is sent ([asyncio runner documentation](https://docs.python.org/3.11/library/asyncio-runner.html#handling-keyboard-interruption)). This limit applies only to that termination operation; normal `GET` streams and `POST` tool calls retain their usual HTTP timeouts. It is specific to reverse-client mode and does not change the stateful/stateless behavior of proxied HTTP servers.
+When the proxy is a **Streamable HTTP client**, it bounds the final MCP session-termination `DELETE` request, including reading its response body, to five seconds. After cancellation or timeout, closing a received response gets a shielded, cooperative grace of up to one second; cleanup code that ignores cancellation can take longer. This limit applies only to that termination operation; normal `GET` streams and `POST` tool calls retain their usual HTTP timeouts. It is specific to reverse-client mode and does not change the stateful/stateless behavior of proxied HTTP servers.
+
+HTTPS connections trust the operating system's certificate store. Set `SSL_CERT_FILE` or pass `--verify-ssl <path>` to use a specific CA bundle. `--verify-ssl` does not apply to the OAuth2 `--token-url` request.
 
 In reverse Streamable HTTP mode, an HTTP `404` on a `POST` for an established upstream session marks that session lost. The operation that received the `404` is never retried; its failure follows the existing proxy handling, and the server may already have applied it. A later explicit request may use a replacement session only when its complete initialization handshake matches the original. The proxy does not restore subscriptions, logging levels, or other upstream session-local state; after stateful resource or logging operations, or when the handshake changes, it refuses later requests and the MCP client must restart. Progress notifications are sent only to the current healthy session and are not buffered or replayed.
 
@@ -291,6 +298,8 @@ server you want to use:
 ## Installation
 
 ### Installing via PyPI
+
+Requires Python 3.11 or later.
 
 The stable version of the package is available on the PyPI repository. You can install it using the following command:
 

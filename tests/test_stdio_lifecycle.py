@@ -24,6 +24,7 @@ from mcp.shared.message import SessionMessage
 from sse_starlette.sse import AppStatus
 
 from mcp_proxy import stdio as stdio_module
+from tests.in_memory import calls_tool, lists_tools
 from tests.test_mcp_server import BackgroundServer, create_starlette_app
 
 _MAX_STDIN_FRAME_BYTES = 4 * 1024 * 1024
@@ -433,7 +434,8 @@ async def test_remote_error_with_stdin_open(transport: str) -> None:
             stderr = await asyncio.wait_for(process.stderr.read(), timeout=10)
             await asyncio.wait_for(process.wait(), timeout=5)
             assert process.returncode != 0
-            assert b"403 Forbidden" in stderr
+            # SDK v2 hides the HTTP status from its error, so rely on the proxy's response log.
+            assert (b"403 Forbidden" if transport == "sse" else b"POST - 403") in stderr
         finally:
             assert process.stdin is not None
             process.stdin.close()
@@ -530,16 +532,18 @@ async def test_stdio_forwards_tools_list_and_utf8_tool_call(
     tool = types.Tool(
         name="echo",
         description="Return the supplied message",
-        inputSchema={"type": "object", "properties": {"message": {"type": "string"}}},
+        input_schema={"type": "object", "properties": {"message": {"type": "string"}}},
     )
 
-    @remote.list_tools()  # type: ignore[no-untyped-call,misc]
+    @lists_tools(remote)
     async def list_tools() -> list[types.Tool]:
         return [tool]
 
-    @remote.call_tool()  # type: ignore[misc]
-    async def call_tool(_name: str, arguments: dict[str, object] | None) -> list[types.Content]:
-        value = arguments.get("message", "") if arguments else ""
+    @calls_tool(remote)
+    async def call_tool(
+        _name: str, arguments: dict[str, object] | None
+    ) -> list[types.ContentBlock]:
+        value = arguments.get("message", "")
         return [types.TextContent(type="text", text=str(value))]
 
     server = BackgroundServer(
@@ -680,7 +684,8 @@ async def test_stdin_eof_after_http_acceptance_during_mcp_initialize(  # noqa: P
             await asyncio.wait_for(accepted.wait(), timeout=10)
             assert process.returncode is None
             process.stdin.close()
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
+            # The SDK still sends DELETE for an assigned session, bounded to five seconds.
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=8)
             assert process.returncode == 0, stderr.decode()
             assert stdout == b""
             await asyncio.wait_for(disconnected.wait(), timeout=5)
@@ -778,7 +783,7 @@ async def test_stdin_eof_after_initialize(
     remote: Server[object] = Server("lifecycle-test")
     requested = asyncio.Event()
 
-    @remote.list_tools()  # type: ignore[no-untyped-call,misc]
+    @lists_tools(remote)
     async def list_tools() -> list[types.Tool]:
         requested.set()
         await asyncio.Event().wait()

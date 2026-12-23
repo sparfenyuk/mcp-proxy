@@ -13,18 +13,22 @@ import json
 import typing as t
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
 from mcp import types
 from mcp.client.session import ClientSession
 from mcp.server import Server
-from mcp.shared.exceptions import McpError, UrlElicitationRequiredError
-from mcp.shared.memory import create_connected_server_and_client_session
-from pydantic import AnyUrl
+from mcp.shared.exceptions import MCPError, UrlElicitationRequiredError
 
 from mcp_proxy.proxy_server import create_proxy_server
+from tests.in_memory import (
+    calls_tool,
+    create_connected_server_and_client_session,
+    handles,
+    lists_tools,
+)
 
 TOOL_INPUT_SCHEMA = {"type": "object", "properties": {"input1": {"type": "string"}}}
 
@@ -40,7 +44,7 @@ def tool() -> types.Tool:
     return types.Tool(
         name="tool",
         description="tool-description",
-        inputSchema=TOOL_INPUT_SCHEMA,
+        input_schema=TOOL_INPUT_SCHEMA,
     )
 
 
@@ -74,8 +78,8 @@ async def test_proxy_preserves_server_version() -> None:
     async with proxy(server) as session:
         result = await session.initialize()
 
-    assert result.serverInfo.name == "versioned-server"
-    assert result.serverInfo.version == "2.4.1"
+    assert result.server_info.name == "versioned-server"
+    assert result.server_info.version == "2.4.1"
 
 
 async def test_server_instructions_are_preserved(
@@ -95,9 +99,9 @@ async def test_server_instructions_are_preserved(
 def server_can_list_prompts(server: Server[object], prompt: types.Prompt) -> Server[object]:
     """Return a server instance with prompts."""
 
-    @server.list_prompts()  # type: ignore[no-untyped-call,misc]
-    async def _() -> list[types.Prompt]:
-        return [prompt]
+    @handles(server, "prompts/list")
+    async def _(_params: object) -> types.ListPromptsResult:
+        return types.ListPromptsResult(prompts=[prompt])
 
     return server
 
@@ -108,7 +112,10 @@ def server_can_get_prompt(
     prompt_callback: Callable[[str, dict[str, str] | None], Awaitable[types.GetPromptResult]],
 ) -> Server[object]:
     """Return a server instance with prompts."""
-    server_can_list_prompts.get_prompt()(prompt_callback)  # type: ignore[no-untyped-call]
+
+    @handles(server_can_list_prompts, "prompts/get")
+    async def _(params: types.GetPromptRequestParams) -> types.GetPromptResult:
+        return await prompt_callback(params.name, params.arguments)
 
     return server_can_list_prompts
 
@@ -117,7 +124,7 @@ def server_can_get_prompt(
 def server_can_list_tools(server: Server[object], tool: types.Tool) -> Server[object]:
     """Return a server instance with tools."""
 
-    @server.list_tools()  # type: ignore[no-untyped-call,misc]
+    @lists_tools(server)
     async def _() -> list[types.Tool]:
         return [tool]
 
@@ -131,48 +138,49 @@ async def test_list_tools_pagination(
     cursor: str,
 ) -> None:
     """Preserve pagination params, second-page tools and the terminal cursor through the proxy."""
-    tools = [types.Tool(name=f"tool-{index}", inputSchema={}) for index in range(14)]
-    received_params: list[types.PaginatedRequestParams | None] = []
+    tools = [
+        types.Tool(name=f"tool-{index}", input_schema=TOOL_INPUT_SCHEMA) for index in range(14)
+    ]
+    received_params: list[types.PaginatedRequestParams] = []
 
-    async def list_tools(request: types.ListToolsRequest) -> types.ServerResult:
-        received_params.append(request.params)
-        if request.params is not None and request.params.cursor == cursor:
-            return types.ServerResult(types.ListToolsResult(tools=tools[8:]))
-        return types.ServerResult(types.ListToolsResult(tools=tools[:8], nextCursor=cursor))
-
-    server.request_handlers[types.ListToolsRequest] = list_tools
+    @handles(server, "tools/list")
+    async def list_tools(params: types.PaginatedRequestParams) -> types.ListToolsResult:
+        received_params.append(params)
+        if params.cursor == cursor:
+            return types.ListToolsResult(tools=tools[8:])
+        return types.ListToolsResult(tools=tools[:8], next_cursor=cursor)
 
     async with session_generator(server) as session:
         await session.initialize()
         first_page = await session.list_tools()
         assert first_page.tools == tools[:8]
-        assert first_page.nextCursor == cursor
+        assert first_page.next_cursor == cursor
 
         params = types.PaginatedRequestParams(
-            cursor=first_page.nextCursor,
-            _meta=types.RequestParams.Meta(progressToken="pagination"),
+            cursor=first_page.next_cursor,
+            _meta={"progress_token": "pagination"},
         )
         last_page = await session.list_tools(params=params)
         assert last_page.tools == tools[8:]
-        assert last_page.nextCursor is None
+        assert last_page.next_cursor is None
         assert first_page.tools + last_page.tools == tools
-        assert received_params == [None, params]
+        assert [received.cursor for received in received_params] == [None, cursor]
+        assert received_params[1].meta == params.meta
 
 
 @pytest.fixture
 def server_can_call_tool(
     server_can_list_tools: Server[object],
-    tool_callback: Callable[..., t.Awaitable[t.Iterable[types.Content]]],
+    tool_callback: Callable[..., t.Awaitable[t.Iterable[types.ContentBlock]]],
 ) -> Server[object]:
     """Return a server instance with tools."""
 
-    @server_can_list_tools.call_tool()  # type: ignore[misc]
+    @calls_tool(server_can_list_tools)
     async def _wrapped_call_tool(
         name: str,
         arguments: dict[str, t.Any] | None,
-        _context: object | None = None,
-    ) -> t.Iterable[types.Content]:
-        return await tool_callback(name, arguments or {}, _context)
+    ) -> t.Iterable[types.ContentBlock]:
+        return await tool_callback(name, arguments or {})
 
     return server_can_list_tools
 
@@ -181,9 +189,9 @@ def server_can_call_tool(
 def server_can_list_resources(server: Server[object], resource: types.Resource) -> Server[object]:
     """Return a server instance with resources."""
 
-    @server.list_resources()  # type: ignore[no-untyped-call,misc]
-    async def _() -> list[types.Resource]:
-        return [resource]
+    @handles(server, "resources/list")
+    async def _(_params: object) -> types.ListResourcesResult:
+        return types.ListResourcesResult(resources=[resource])
 
     return server
 
@@ -195,9 +203,9 @@ def server_can_list_resource_templates(
 ) -> Server[object]:
     """Return a server instance with resources."""
 
-    @server_can_list_resources.list_resource_templates()  # type: ignore[no-untyped-call,misc]
-    async def _() -> list[types.ResourceTemplate]:
-        return [resource_template]
+    @handles(server_can_list_resources, "resources/templates/list")
+    async def _(_params: object) -> types.ListResourceTemplatesResult:
+        return types.ListResourceTemplatesResult(resource_templates=[resource_template])
 
     return server_can_list_resources
 
@@ -205,10 +213,14 @@ def server_can_list_resource_templates(
 @pytest.fixture
 def server_can_subscribe_resource(
     server_can_list_resources: Server[object],
-    subscribe_callback: Callable[[AnyUrl], Awaitable[None]],
+    subscribe_callback: Callable[[str], Awaitable[None]],
 ) -> Server[object]:
     """Return a server instance with resource templates."""
-    server_can_list_resources.subscribe_resource()(subscribe_callback)  # type: ignore[no-untyped-call]
+
+    @handles(server_can_list_resources, "resources/subscribe")
+    async def _subscribe(params: types.SubscribeRequestParams) -> types.EmptyResult:
+        await subscribe_callback(params.uri)
+        return types.EmptyResult()
 
     return server_can_list_resources
 
@@ -216,10 +228,19 @@ def server_can_subscribe_resource(
 @pytest.fixture
 def server_can_unsubscribe_resource(
     server_can_list_resources: Server[object],
-    unsubscribe_callback: Callable[[AnyUrl], Awaitable[None]],
+    unsubscribe_callback: Callable[[str], Awaitable[None]],
 ) -> Server[object]:
     """Return a server instance with resource templates."""
-    server_can_list_resources.unsubscribe_resource()(unsubscribe_callback)  # type: ignore[no-untyped-call]
+
+    # The proxy forwards both methods only when the server advertises subscriptions.
+    @handles(server_can_list_resources, "resources/subscribe")
+    async def _subscribe(_params: object) -> types.EmptyResult:
+        return types.EmptyResult()
+
+    @handles(server_can_list_resources, "resources/unsubscribe")
+    async def _unsubscribe(params: types.UnsubscribeRequestParams) -> types.EmptyResult:
+        await unsubscribe_callback(params.uri)
+        return types.EmptyResult()
 
     return server_can_list_resources
 
@@ -227,10 +248,16 @@ def server_can_unsubscribe_resource(
 @pytest.fixture
 def server_can_read_resource(
     server_can_list_resources: Server[object],
-    resource_callback: Callable[[AnyUrl], Awaitable[str | bytes]],
+    resource_callback: Callable[[str], Awaitable[str]],
 ) -> Server[object]:
     """Return a server instance with resources."""
-    server_can_list_resources.read_resource()(resource_callback)  # type: ignore[no-untyped-call]
+
+    @handles(server_can_list_resources, "resources/read")
+    async def _(params: types.ReadResourceRequestParams) -> types.ReadResourceResult:
+        text = await resource_callback(params.uri)
+        return types.ReadResourceResult(
+            contents=[types.TextResourceContents(uri=params.uri, text=text)],
+        )
 
     return server_can_list_resources
 
@@ -241,7 +268,11 @@ def server_can_set_logging_level(
     logging_level_callback: Callable[[types.LoggingLevel], Awaitable[None]],
 ) -> Server[object]:
     """Return a server instance with logging capabilities."""
-    server.set_logging_level()(logging_level_callback)  # type: ignore[no-untyped-call]
+
+    @handles(server, "logging/setLevel")
+    async def _(params: types.SetLevelRequestParams) -> types.EmptyResult:
+        await logging_level_callback(params.level)
+        return types.EmptyResult()
 
     return server
 
@@ -268,13 +299,10 @@ def server_can_complete(
 ) -> Server[object]:
     """Return a server instance with logging capabilities."""
 
-    @server.completion()  # type: ignore[no-untyped-call,misc]
-    async def _completion(
-        reference: types.PromptReference | types.ResourceTemplateReference,
-        argument: types.CompletionArgument,
-        context: types.CompletionContext | None = None,
-    ) -> types.Completion | None:
-        return await complete_callback(reference, argument, context)
+    @handles(server, "completion/complete")
+    async def _(params: types.CompleteRequestParams) -> types.CompleteResult:
+        completion = await complete_callback(params.ref, params.argument, params.context)
+        return types.CompleteResult(completion=completion or types.Completion(values=[]))
 
     return server
 
@@ -297,7 +325,7 @@ async def test_list_prompts(
         list_prompts_result = await session.list_prompts()
         assert list_prompts_result.prompts == [prompt]
 
-        with pytest.raises(McpError, match="Method not found"):
+        with pytest.raises(MCPError, match="Method not found"):
             await session.list_tools()
 
 
@@ -307,7 +335,7 @@ async def test_list_prompts(
         types.Tool(
             name="tool-name",
             description="tool-description",
-            inputSchema=TOOL_INPUT_SCHEMA,
+            input_schema=TOOL_INPUT_SCHEMA,
         ),
     ],
 )
@@ -328,7 +356,7 @@ async def test_list_tools(
         list_tools_result = await session.list_tools()
         assert list_tools_result.tools == [tool]
 
-        with pytest.raises(McpError, match="Method not found"):
+        with pytest.raises(MCPError, match="Method not found"):
             await session.list_prompts()
 
 
@@ -377,14 +405,13 @@ async def test_call_tool(
         tool_callback.return_value = []
         call_tool_result = await session.call_tool("tool", {})
         assert call_tool_result.content == []
-        assert not call_tool_result.isError
+        assert not call_tool_result.is_error
 
         # Verify the tool callback was called
         tool_callback.assert_called_once()
         call_args = tool_callback.call_args
         assert call_args[0][0] == "tool"  # name
         assert call_args[0][1] == {}  # arguments
-        # _context (third arg) may be None or an object depending on mode
         tool_callback.reset_mock()
 
 
@@ -420,23 +447,20 @@ async def test_call_tool_preserves_protocol_errors(
     """Keep protocol error codes and data available to clients on both paths."""
     calls: list[dict[str, t.Any] | None] = []
 
-    async def call_tool(_request: types.CallToolRequest) -> types.ServerResult:
-        calls.append(_request.params.arguments)
-        if _request.params.arguments == {"ready": True}:
-            return types.ServerResult(
-                types.CallToolResult(content=[types.TextContent(type="text", text="Ready")]),
-            )
-        raise McpError(error)
-
-    server_can_list_tools.request_handlers[types.CallToolRequest] = call_tool
+    @handles(server_can_list_tools, "tools/call")
+    async def call_tool(params: types.CallToolRequestParams) -> types.CallToolResult:
+        calls.append(params.arguments)
+        if params.arguments == {"ready": True}:
+            return types.CallToolResult(content=[types.TextContent(type="text", text="Ready")])
+        raise MCPError.from_error_data(error)
 
     async with session_generator(server_can_list_tools) as session:
         await session.initialize()
-        with pytest.raises(McpError) as raised:
+        with pytest.raises(MCPError) as raised:
             await session.call_tool("tool", {})
         assert raised.value.error == error
         result = await session.call_tool("tool", {"ready": True})
-        assert not result.isError
+        assert not result.is_error
         assert result.content == [types.TextContent(type="text", text="Ready")]
         assert calls == [{}, {"ready": True}]
 
@@ -449,11 +473,11 @@ async def test_url_elicitation_from_tool_handler(
     elicitation = types.ElicitRequestURLParams(
         mode="url",
         url="https://example.invalid/authorize",
-        elicitationId="auth-1",
+        elicitation_id="auth-1",
         message="Authorize this tool",
     )
 
-    @server_can_list_tools.call_tool()  # type: ignore[misc]
+    @calls_tool(server_can_list_tools)
     async def require_authorization(
         _name: str,
         _arguments: dict[str, t.Any] | None,
@@ -462,7 +486,7 @@ async def test_url_elicitation_from_tool_handler(
 
     async with session_generator(server_can_list_tools) as session:
         await session.initialize()
-        with pytest.raises(McpError) as raised:
+        with pytest.raises(MCPError) as raised:
             await session.call_tool("tool", {})
         challenge = UrlElicitationRequiredError.from_error(raised.value.error)
         assert challenge.elicitations == [elicitation]
@@ -474,7 +498,7 @@ async def test_call_tool_execution_errors_remain_tool_results(
 ) -> None:
     """Ordinary tool failures must remain isError results rather than protocol errors."""
 
-    @server_can_list_tools.call_tool()  # type: ignore[misc]
+    @calls_tool(server_can_list_tools)
     async def fail_tool(
         _name: str,
         _arguments: dict[str, t.Any] | None,
@@ -484,7 +508,7 @@ async def test_call_tool_execution_errors_remain_tool_results(
     async with session_generator(server_can_list_tools) as session:
         await session.initialize()
         result = await session.call_tool("tool", {})
-        assert result.isError
+        assert result.is_error
         assert result.content == [types.TextContent(type="text", text="Upstream tool failed")]
 
 
@@ -495,7 +519,7 @@ async def test_call_tool_execution_errors_remain_tool_results(
         (
             [
                 types.TextContent(type="text", text=" \n"),
-                types.ImageContent(type="image", data="aGVsbG8=", mimeType="image/png"),
+                types.ImageContent(type="image", data="aGVsbG8=", mime_type="image/png"),
             ],
             {},
             "{}",
@@ -508,7 +532,7 @@ async def test_call_tool_execution_errors_remain_tool_results(
         (
             [
                 types.TextContent(type="text", text=" \n"),
-                types.ImageContent(type="image", data="aGVsbG8=", mimeType="image/png"),
+                types.ImageContent(type="image", data="aGVsbG8=", mime_type="image/png"),
             ],
             None,
             None,
@@ -517,7 +541,7 @@ async def test_call_tool_execution_errors_remain_tool_results(
 )
 async def test_proxy_adds_text_for_structured_only_tool_result(
     server_can_list_tools: Server[object],
-    content: list[types.Content],
+    content: list[types.ContentBlock],
     structured_content: dict[str, t.Any] | None,
     expected_text: str | None,
 ) -> None:
@@ -525,15 +549,14 @@ async def test_proxy_adds_text_for_structured_only_tool_result(
     metadata = {"source": "upstream"}
     result = types.CallToolResult(
         content=content,
-        structuredContent=structured_content,
-        isError=True,
+        structured_content=structured_content,
+        is_error=True,
         _meta=metadata,
     )
 
-    async def call_tool(_request: types.CallToolRequest) -> types.ServerResult:
-        return types.ServerResult(result)
-
-    server_can_list_tools.request_handlers[types.CallToolRequest] = call_tool
+    @handles(server_can_list_tools, "tools/call")
+    async def call_tool(_params: object) -> types.CallToolResult:
+        return result
 
     async with proxy(server_can_list_tools) as session:
         await session.initialize()
@@ -545,20 +568,20 @@ async def test_proxy_adds_text_for_structured_only_tool_result(
         expected_content.append(types.TextContent(type="text", text=expected_text))
 
     assert proxied_result.content == expected_content
-    assert proxied_result.structuredContent == structured_content
-    assert proxied_result.isError
+    assert proxied_result.structured_content == structured_content
+    assert proxied_result.is_error
     assert proxied_result.meta == metadata
     assert result.content == content
     if expected_text is not None:
         assert json.loads(proxied_result.content[-1].text) == structured_content
-    assert proxied_result.structuredContent == structured_content
+    assert proxied_result.structured_content == structured_content
 
 
 @pytest.mark.parametrize(
     "resource",
     [
         types.Resource(
-            uri=AnyUrl("scheme://resource-uri"),
+            uri="scheme://resource-uri",
             name="resource-name",
             description="resource-description",
         ),
@@ -586,7 +609,7 @@ async def test_list_resources(
     "resource",
     [
         types.Resource(
-            uri=AnyUrl("scheme://resource-uri"),
+            uri="scheme://resource-uri",
             name="resource-name",
             description="resource-description",
         ),
@@ -596,7 +619,7 @@ async def test_list_resources(
     "resource_template",
     [
         types.ResourceTemplate(
-            uriTemplate="scheme://resource-uri/{resource}",
+            uri_template="scheme://resource-uri/{resource}",
             name="resource-name",
             description="resource-description",
         ),
@@ -612,7 +635,7 @@ async def test_list_resource_templates(
         await session.initialize()
 
         list_resources_result = await session.list_resource_templates()
-        assert list_resources_result.resourceTemplates == [resource_template]
+        assert list_resources_result.resource_templates == [resource_template]
 
 
 @pytest.mark.parametrize("prompt_callback", [AsyncMock()])
@@ -638,7 +661,7 @@ async def test_get_prompt(
     "resource",
     [
         types.Resource(
-            uri=AnyUrl("scheme://resource-uri"),
+            uri="scheme://resource-uri",
             name="resource-name",
             description="resource-description",
         ),
@@ -665,7 +688,7 @@ async def test_read_resource(
     "resource",
     [
         types.Resource(
-            uri=AnyUrl("scheme://resource-uri"),
+            uri="scheme://resource-uri",
             name="resource-name",
             description="resource-description",
         ),
@@ -692,7 +715,7 @@ async def test_subscribe_resource(
     "resource",
     [
         types.Resource(
-            uri=AnyUrl("scheme://resource-uri"),
+            uri="scheme://resource-uri",
             name="resource-name",
             description="resource-description",
         ),
@@ -729,12 +752,14 @@ async def test_send_progress_notification(
     received: list[types.ProgressNotificationParams] = []
     notification_received = anyio.Event()
 
-    async def record_progress(notification: types.ProgressNotification) -> None:
-        received.append(notification.params)
+    async def record_progress(_ctx: object, params: types.ProgressNotificationParams) -> None:
+        received.append(params)
         notification_received.set()
 
-    server_can_send_progress_notification.notification_handlers[types.ProgressNotification] = (
-        record_progress
+    server_can_send_progress_notification.add_notification_handler(
+        "notifications/progress",
+        types.ProgressNotificationParams,
+        record_progress,
     )
 
     async with session_generator(server_can_send_progress_notification) as session:
@@ -749,7 +774,7 @@ async def test_send_progress_notification(
 
         assert received == [
             types.ProgressNotificationParams(
-                progressToken=progress_token,
+                progress_token=progress_token,
                 progress=0.5,
                 total=total,
                 message=message,
@@ -807,7 +832,7 @@ async def test_complete_not_supported(
         assert result.capabilities.tools is not None
         assert result.capabilities.completions is None
 
-        with pytest.raises(McpError, match="Method not found"):
+        with pytest.raises(MCPError, match="Method not found"):
             await session.complete(
                 types.PromptReference(type="ref/prompt", name="prompt"),
                 argument={"name": "argument", "value": "value"},
@@ -833,7 +858,7 @@ async def test_call_tool_with_error(
         tool_callback.side_effect = Exception("Error")
 
         call_tool_result = await session.call_tool("tool", {})
-        assert call_tool_result.isError
+        assert call_tool_result.is_error
 
 
 @pytest.mark.parametrize("tool_callback", [AsyncMock()])
@@ -866,11 +891,11 @@ async def test_call_tool_with_meta_parameter(
         call_tool_result = await session.call_tool(
             "tool",
             {"input1": "test-value"},
-            meta={"progressToken": progress_token},
+            meta={"progress_token": progress_token},
         )
 
         # Verify the tool was called successfully
-        assert not call_tool_result.isError
+        assert not call_tool_result.is_error
         assert len(call_tool_result.content) == 1
         assert call_tool_result.content[0].text == "Tool executed successfully"
 
@@ -911,7 +936,7 @@ async def test_call_tool_without_meta_parameter(
         call_tool_result = await session.call_tool("tool", {"input1": "test-value"})
 
         # Verify the tool was called successfully
-        assert not call_tool_result.isError
+        assert not call_tool_result.is_error
         assert len(call_tool_result.content) == 1
         assert call_tool_result.content[0].text == "Tool executed without meta"
 
@@ -920,7 +945,6 @@ async def test_call_tool_without_meta_parameter(
         call_args = tool_callback.call_args
         assert call_args[0][0] == "tool"  # name
         assert call_args[0][1] == {"input1": "test-value"}  # arguments
-        # _context (third arg) may be None or an object depending on mode
         tool_callback.reset_mock()
 
 
@@ -949,7 +973,7 @@ async def test_call_tool_with_none_meta_parameter(
         )
 
         # Verify the tool was called successfully
-        assert not call_tool_result.isError
+        assert not call_tool_result.is_error
         assert len(call_tool_result.content) == 1
         assert call_tool_result.content[0].text == "Tool executed with None meta"
 
@@ -958,7 +982,6 @@ async def test_call_tool_with_none_meta_parameter(
         call_args = tool_callback.call_args
         assert call_args[0][0] == "tool"  # name
         assert call_args[0][1] == {"input1": "test-value"}  # arguments
-        # _context (third arg) may be None or an object depending on mode
         tool_callback.reset_mock()
 
 
@@ -1000,11 +1023,11 @@ async def test_call_tool_with_progress_callback(
         call_tool_result = await session.call_tool(
             "tool",
             {"input1": "test-value"},
-            meta={"progressToken": progress_token},
+            meta={"progress_token": progress_token},
         )
 
         # Verify the tool was called successfully
-        assert not call_tool_result.isError
+        assert not call_tool_result.is_error
         assert len(call_tool_result.content) == 1
         assert call_tool_result.content[0].text == "Tool executed with progress"
 
@@ -1050,7 +1073,7 @@ async def test_call_tool_progress_forwarding_without_token(
         )
 
         # Verify the tool was called successfully
-        assert not call_tool_result.isError
+        assert not call_tool_result.is_error
         assert len(call_tool_result.content) == 1
         assert call_tool_result.content[0].text == "Tool executed"
 
@@ -1066,15 +1089,36 @@ async def test_proxy_reports_exception_type_when_tool_error_has_no_message() -> 
     """Closed-stream failures must return useful text instead of a blank tool error."""
     remote = AsyncMock(spec=ClientSession)
     remote.initialize.return_value = types.InitializeResult(
-        protocolVersion=types.LATEST_PROTOCOL_VERSION,
+        protocol_version="2025-11-25",
         capabilities=types.ServerCapabilities(tools=types.ToolsCapability()),
-        serverInfo=types.Implementation(name="upstream", version="1"),
+        server_info=types.Implementation(name="upstream", version="1"),
     )
     remote.call_tool.side_effect = RuntimeError()
     server = await create_proxy_server(remote)
-    handler = server.request_handlers[types.CallToolRequest]
-    result = await handler(
-        types.CallToolRequest(params=types.CallToolRequestParams(name="tool", arguments={})),
+    entry = server.get_request_handler("tools/call")
+    assert entry is not None
+    result = await entry.handler(
+        Mock(),
+        types.CallToolRequestParams(name="tool", arguments={}),
     )
-    assert result.root.isError
-    assert result.root.content[0].text == "RuntimeError"
+    assert result.is_error
+    assert result.content[0].text == "RuntimeError"
+
+
+async def test_proxy_mirrors_missing_resource_subscriptions(
+    session_generator: SessionContextManager,
+    server_can_list_resources: Server[object],
+) -> None:
+    """Do not advertise subscriptions that the upstream server cannot serve."""
+    async with session_generator(server_can_list_resources) as session:
+        result = await session.initialize()
+        assert result.capabilities.resources is not None
+        assert not result.capabilities.resources.subscribe
+        with pytest.raises(MCPError, match="Method not found"):
+            await session.subscribe_resource("scheme://resource-uri")
+
+
+@pytest.fixture
+def resource() -> types.Resource:
+    """Provide a default resource for tests that do not override it."""
+    return types.Resource(uri="scheme://resource-uri", name="resource-name")

@@ -10,13 +10,14 @@ from http import HTTPStatus
 from types import TracebackType
 
 import anyio
-import httpx
+import httpx2
 from mcp import types
 from mcp.client.session import ClientSession
 
 if t.TYPE_CHECKING:
+    from typing import Self
+
     from anyio.abc import TaskGroup
-    from typing_extensions import Self
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ class SessionObserver:
         self._candidate_session_id: str | None = None
         self._established_session_id: str | None = None
 
-    async def observe(self, response: httpx.Response) -> None:
+    async def observe(self, response: httpx2.Response) -> None:
         """Observe status and headers without reading the response or request body."""
         request = response.request
         if request.method.upper() != "POST":
