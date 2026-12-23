@@ -16,14 +16,16 @@ import shlex
 import signal
 import sys
 import typing as t
+import warnings
 from importlib.metadata import version
 
-from httpx import Auth, BasicAuth, DigestAuth
-from httpx_auth import OAuth2ClientCredentials
+from httpx2 import Auth, BasicAuth, DigestAuth
+from mcp import MCPDeprecationWarning
 from mcp.client.stdio import StdioServerParameters
 
 from .config_loader import is_valid_named_server_name, load_named_server_configs_from_file
 from .mcp_server import DEFAULT_EXPOSE_HEADERS, MCPServerSettings, run_mcp_server
+from .oauth import OAuth2ClientCredentials
 from .sse_client import run_sse_client
 from .streamablehttp_client import run_streamablehttp_client
 
@@ -349,8 +351,8 @@ def _setup_logging(*, level: str, debug: bool) -> logging.Logger:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     for logger_name in (
-        "httpx",
-        "httpcore",
+        "httpx2",
+        "httpcore2",
         "mcp.client.sse",
         "mcp.client.streamable_http",
         "mcp.server.lowlevel.server",
@@ -574,6 +576,9 @@ def main() -> None:
     parser = _setup_argument_parser()
     args_parsed = parser.parse_args()
     logger = _setup_logging(level=args_parsed.log_level, debug=args_parsed.debug)
+
+    # The proxy forwards deprecated methods for peers that still use them.
+    warnings.filterwarnings("ignore", category=MCPDeprecationWarning)
 
     # Validate required arguments
     if (

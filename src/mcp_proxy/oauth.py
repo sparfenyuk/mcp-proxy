@@ -1,0 +1,68 @@
+"""OAuth2 client credentials authentication for a configured token endpoint."""
+
+import time
+from collections.abc import AsyncGenerator
+from typing import NoReturn
+
+import anyio
+import httpx2
+
+_EARLY_EXPIRY_SECONDS = 30
+_TOKEN_TIMEOUT_SECONDS = 60
+
+
+class OAuth2ClientCredentials(httpx2.Auth):
+    """Fetch and cache a Bearer token with the client credentials grant.
+
+    The SDK's own provider needs the authorization server's issuer, while the CLI takes its
+    token endpoint.
+    """
+
+    def __init__(self, token_url: str, client_id: str, client_secret: str) -> None:
+        """Store the credentials without connecting."""
+        self._token_url = token_url
+        self._credentials = httpx2.BasicAuth(client_id, client_secret)
+        self._lock = anyio.Lock()
+        self._token = ""
+        self._expires_at = 0.0
+
+    def sync_auth_flow(self, request: httpx2.Request) -> NoReturn:  # noqa: ARG002
+        """Refuse synchronous clients instead of sending an unauthenticated request."""
+        raise RuntimeError("OAuth2ClientCredentials needs an httpx2.AsyncClient")
+
+    async def async_auth_flow(
+        self,
+        request: httpx2.Request,
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        """Add a current token to the request."""
+        async with self._lock:
+            if not time.monotonic() < self._expires_at:
+                await self._fetch_token()
+            token = self._token
+        request.headers["Authorization"] = f"Bearer {token}"
+        yield request
+
+    async def _fetch_token(self) -> None:
+        # A separate client keeps upstream headers and a disabled --verify-ssl away from the
+        # request that carries the client secret.
+        async with httpx2.AsyncClient(timeout=_TOKEN_TIMEOUT_SECONDS) as client:
+            response = await client.post(
+                self._token_url,
+                data={"grant_type": "client_credentials"},
+                auth=self._credentials,
+            )
+        if not response.is_success:
+            message = f"OAuth2 token request failed with HTTP {response.status_code}"
+            raise httpx2.RequestError(message, request=response.request)
+        try:
+            body = response.json()
+            token = body["access_token"]
+            # Without expires_in the lifetime is unknown, so the next request fetches a new token.
+            lifetime = float(body.get("expires_in") or 0)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            token = None
+        if not isinstance(token, str) or not token:
+            message = "OAuth2 token response is invalid"
+            raise httpx2.RequestError(message, request=response.request)
+        self._token = token
+        self._expires_at = time.monotonic() + lifetime - _EARLY_EXPIRY_SECONDS

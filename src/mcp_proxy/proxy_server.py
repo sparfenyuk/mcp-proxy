@@ -9,14 +9,14 @@ import typing as t
 
 from mcp import server, types
 from mcp.client.session import ClientSession
-from mcp.server.lowlevel.server import request_ctx
-from mcp.shared.exceptions import McpError
+from mcp.server import ServerRequestContext
+from mcp.shared.exceptions import MCPError
 
 logger = logging.getLogger(__name__)
 
 
 def _with_structured_content_text(result: types.CallToolResult) -> types.CallToolResult:
-    if result.structuredContent is not None and not any(
+    if result.structured_content is not None and not any(
         isinstance(content, types.TextContent) and content.text.strip()
         for content in result.content
     ):
@@ -26,12 +26,38 @@ def _with_structured_content_text(result: types.CallToolResult) -> types.CallToo
                     *result.content,
                     types.TextContent(
                         type="text",
-                        text=json.dumps(result.structuredContent, indent=2),
+                        text=json.dumps(result.structured_content, indent=2),
                     ),
                 ],
             },
         )
     return result
+
+
+# A 2026-07-28 client describes its own connection in every request. Remote connections use the
+# initialize handshake, and such servers reject requests that carry these keys.
+_CONNECTION_META_KEYS = frozenset(
+    {
+        types.PROTOCOL_VERSION_META_KEY,
+        types.CLIENT_INFO_META_KEY,
+        types.CLIENT_CAPABILITIES_META_KEY,
+        types.LOG_LEVEL_META_KEY,
+    },
+)
+
+
+def _remote_meta(meta: types.RequestParamsMeta | None) -> types.RequestParamsMeta | None:
+    """Return the request metadata without the keys that describe the client's connection."""
+    if meta is None:
+        return None
+    return t.cast(
+        "types.RequestParamsMeta",
+        {key: value for key, value in meta.items() if key not in _CONNECTION_META_KEYS},
+    )
+
+
+def _remote_page(params: types.PaginatedRequestParams) -> types.PaginatedRequestParams:
+    return params.model_copy(update={"meta": _remote_meta(params.meta)})
 
 
 async def create_proxy_server(remote_app: ClientSession) -> server.Server[object]:  # noqa: C901, PLR0915
@@ -42,97 +68,118 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
 
     logger.debug("Configuring proxied MCP server...")
     app: server.Server[object] = server.Server(
-        name=response.serverInfo.name,
-        version=response.serverInfo.version,
+        name=response.server_info.name,
+        version=response.server_info.version,
         instructions=response.instructions,
     )
 
     if capabilities.prompts:
         logger.debug("Capabilities: adding Prompts...")
 
-        async def _list_prompts(req: types.ListPromptsRequest) -> types.ServerResult:
-            result = await remote_app.list_prompts(params=req.params)
-            return types.ServerResult(result)
+        async def _list_prompts(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.PaginatedRequestParams,
+        ) -> types.ListPromptsResult:
+            return await remote_app.list_prompts(params=_remote_page(params))
 
-        app.request_handlers[types.ListPromptsRequest] = _list_prompts
+        app.add_request_handler("prompts/list", types.PaginatedRequestParams, _list_prompts)
 
-        async def _get_prompt(req: types.GetPromptRequest) -> types.ServerResult:
-            result = await remote_app.get_prompt(req.params.name, req.params.arguments)
-            return types.ServerResult(result)
+        async def _get_prompt(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.GetPromptRequestParams,
+        ) -> types.GetPromptResult:
+            return await remote_app.get_prompt(params.name, params.arguments)
 
-        app.request_handlers[types.GetPromptRequest] = _get_prompt
+        app.add_request_handler("prompts/get", types.GetPromptRequestParams, _get_prompt)
 
     if capabilities.resources:
         logger.debug("Capabilities: adding Resources...")
 
-        async def _list_resources(req: types.ListResourcesRequest) -> types.ServerResult:
-            result = await remote_app.list_resources(params=req.params)
-            return types.ServerResult(result)
+        async def _list_resources(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.PaginatedRequestParams,
+        ) -> types.ListResourcesResult:
+            return await remote_app.list_resources(params=_remote_page(params))
 
-        app.request_handlers[types.ListResourcesRequest] = _list_resources
+        app.add_request_handler("resources/list", types.PaginatedRequestParams, _list_resources)
 
         async def _list_resource_templates(
-            req: types.ListResourceTemplatesRequest,
-        ) -> types.ServerResult:
-            result = await remote_app.list_resource_templates(params=req.params)
-            return types.ServerResult(result)
+            _ctx: ServerRequestContext[t.Any],
+            params: types.PaginatedRequestParams,
+        ) -> types.ListResourceTemplatesResult:
+            return await remote_app.list_resource_templates(params=_remote_page(params))
 
-        app.request_handlers[types.ListResourceTemplatesRequest] = _list_resource_templates
+        app.add_request_handler(
+            "resources/templates/list", types.PaginatedRequestParams, _list_resource_templates
+        )
 
-        async def _read_resource(req: types.ReadResourceRequest) -> types.ServerResult:
-            result = await remote_app.read_resource(req.params.uri)
-            return types.ServerResult(result)
+        async def _read_resource(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.ReadResourceRequestParams,
+        ) -> types.ReadResourceResult:
+            return await remote_app.read_resource(params.uri)
 
-        app.request_handlers[types.ReadResourceRequest] = _read_resource
+        app.add_request_handler("resources/read", types.ReadResourceRequestParams, _read_resource)
 
     if capabilities.logging:
         logger.debug("Capabilities: adding Logging...")
 
-        async def _set_logging_level(req: types.SetLevelRequest) -> types.ServerResult:
-            await remote_app.set_logging_level(req.params.level)
-            return types.ServerResult(types.EmptyResult())
+        async def _set_logging_level(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.SetLevelRequestParams,
+        ) -> types.EmptyResult:
+            await remote_app.set_logging_level(params.level)
+            return types.EmptyResult()
 
-        app.request_handlers[types.SetLevelRequest] = _set_logging_level
+        app.add_request_handler("logging/setLevel", types.SetLevelRequestParams, _set_logging_level)
 
-    if capabilities.resources:
-        logger.debug("Capabilities: adding Resources...")
+    # The SDK advertises `subscribe` whenever a handler exists, so mirror the remote server.
+    if capabilities.resources and capabilities.resources.subscribe:
+        logger.debug("Capabilities: adding Resource subscriptions...")
 
-        async def _subscribe_resource(req: types.SubscribeRequest) -> types.ServerResult:
-            await remote_app.subscribe_resource(req.params.uri)
-            return types.ServerResult(types.EmptyResult())
+        async def _subscribe_resource(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.SubscribeRequestParams,
+        ) -> types.EmptyResult:
+            await remote_app.subscribe_resource(params.uri)
+            return types.EmptyResult()
 
-        app.request_handlers[types.SubscribeRequest] = _subscribe_resource
+        app.add_request_handler(
+            "resources/subscribe", types.SubscribeRequestParams, _subscribe_resource
+        )
 
-        async def _unsubscribe_resource(req: types.UnsubscribeRequest) -> types.ServerResult:
-            await remote_app.unsubscribe_resource(req.params.uri)
-            return types.ServerResult(types.EmptyResult())
+        async def _unsubscribe_resource(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.UnsubscribeRequestParams,
+        ) -> types.EmptyResult:
+            await remote_app.unsubscribe_resource(params.uri)
+            return types.EmptyResult()
 
-        app.request_handlers[types.UnsubscribeRequest] = _unsubscribe_resource
+        app.add_request_handler(
+            "resources/unsubscribe", types.UnsubscribeRequestParams, _unsubscribe_resource
+        )
 
     if capabilities.tools:
         logger.debug("Capabilities: adding Tools...")
 
-        async def _list_tools(req: t.Any) -> types.ServerResult:  # noqa: ANN401
-            tools = await remote_app.list_tools(
-                params=req.params if req is not None else None,
-            )
-            return types.ServerResult(tools)
+        async def _list_tools(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.PaginatedRequestParams,
+        ) -> types.ListToolsResult:
+            return await remote_app.list_tools(params=_remote_page(params))
 
-        app.request_handlers[types.ListToolsRequest] = _list_tools
+        app.add_request_handler("tools/list", types.PaginatedRequestParams, _list_tools)
 
-        async def _call_tool(req: types.CallToolRequest) -> types.ServerResult:
+        async def _call_tool(
+            ctx: ServerRequestContext[t.Any],
+            params: types.CallToolRequestParams,
+        ) -> types.CallToolResult:
             try:
-                # Convert meta to dict if present (required for TypedDict compatibility)
-                meta_dict = dict(req.params.meta) if req.params.meta else None
-
-                # Only set up progress forwarding if progressToken is present
-                progress_token = meta_dict.get("progressToken") if meta_dict else None
+                # Only set up progress forwarding if a progress token is present
+                progress_token = params.meta.get("progress_token") if params.meta else None
                 progress_callback = None
 
                 if progress_token is not None:
-                    # Get request context to access server session for progress forwarding
-                    ctx = request_ctx.get()
-
                     # Create progress forwarder callback
                     # Note: The callback receives individual parameters, not a
                     # ProgressNotificationParams object
@@ -153,44 +200,51 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
                     progress_callback = progress_forwarder
 
                 result = await remote_app.call_tool(
-                    req.params.name,
-                    (req.params.arguments or {}),
-                    meta=meta_dict,
+                    params.name,
+                    (params.arguments or {}),
+                    meta=_remote_meta(params.meta),
                     progress_callback=progress_callback,
                 )
-                return types.ServerResult(_with_structured_content_text(result))
-            except McpError:
+                return _with_structured_content_text(result)
+            except MCPError:
                 raise
             except Exception as e:  # noqa: BLE001
-                return types.ServerResult(
-                    types.CallToolResult(
-                        content=[types.TextContent(type="text", text=str(e) or type(e).__name__)],
-                        isError=True,
-                    ),
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=str(e) or type(e).__name__)],
+                    is_error=True,
                 )
 
-        app.request_handlers[types.CallToolRequest] = _call_tool
+        app.add_request_handler("tools/call", types.CallToolRequestParams, _call_tool)
 
-    async def _send_progress_notification(req: types.ProgressNotification) -> None:
+    async def _send_progress_notification(
+        _ctx: ServerRequestContext[t.Any],
+        params: types.ProgressNotificationParams,
+    ) -> None:
         await remote_app.send_progress_notification(
-            req.params.progressToken,
-            req.params.progress,
-            req.params.total,
-            message=req.params.message,
+            params.progress_token,
+            params.progress,
+            params.total,
+            message=params.message,
         )
 
-    app.notification_handlers[types.ProgressNotification] = _send_progress_notification
+    app.add_notification_handler(
+        "notifications/progress",
+        types.ProgressNotificationParams,
+        _send_progress_notification,
+    )
 
     if capabilities.completions is not None:
 
-        async def _complete(req: types.CompleteRequest) -> types.ServerResult:
-            result = await remote_app.complete(
-                req.params.ref,
-                req.params.argument.model_dump(),
-                context_arguments=req.params.context.arguments if req.params.context else None,
+        async def _complete(
+            _ctx: ServerRequestContext[t.Any],
+            params: types.CompleteRequestParams,
+        ) -> types.CompleteResult:
+            return await remote_app.complete(
+                params.ref,
+                params.argument.model_dump(),
+                context_arguments=params.context.arguments if params.context else None,
             )
-            return types.ServerResult(result)
 
-        app.request_handlers[types.CompleteRequest] = _complete
+        app.add_request_handler("completion/complete", types.CompleteRequestParams, _complete)
 
     return app

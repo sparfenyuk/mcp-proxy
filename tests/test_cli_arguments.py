@@ -9,9 +9,9 @@ import typing as t
 from http import HTTPStatus
 from unittest.mock import Mock, patch
 
+import certifi
 import pytest
-from httpx import ASGITransport, AsyncClient, BasicAuth, DigestAuth
-from httpx_auth import OAuth2ClientCredentials
+from httpx2 import ASGITransport, AsyncClient, BasicAuth, DigestAuth
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 
@@ -25,6 +25,7 @@ from mcp_proxy.__main__ import (
 )
 from mcp_proxy.httpx_client import custom_httpx_client
 from mcp_proxy.mcp_server import DEFAULT_EXPOSE_HEADERS
+from mcp_proxy.oauth import OAuth2ClientCredentials
 
 if t.TYPE_CHECKING:
     from argparse import ArgumentParser
@@ -304,7 +305,7 @@ def test_allowed_host_argument_accumulates_trusted_authorities(parser: ArgumentP
     ]
 
 
-@patch("mcp_proxy.httpx_client.httpx.AsyncClient")
+@patch("mcp_proxy.httpx_client.httpx2.AsyncClient")
 def test_custom_httpx_client_disable_ssl(mock_async_client: Mock) -> None:
     """custom_httpx_client passes verify=False to httpx when disabled."""
     custom_httpx_client(verify_ssl=False)
@@ -312,12 +313,12 @@ def test_custom_httpx_client_disable_ssl(mock_async_client: Mock) -> None:
     assert kwargs["verify"] is False
 
 
-@patch("mcp_proxy.httpx_client.httpx.AsyncClient")
+@patch("mcp_proxy.httpx_client.httpx2.AsyncClient")
 def test_custom_httpx_client_cert_path(mock_async_client: Mock) -> None:
-    """custom_httpx_client forwards certificate bundle paths."""
-    custom_httpx_client(verify_ssl="/tmp/cert.pem")  # noqa: S108
+    """custom_httpx_client trusts the certificates in a bundle path."""
+    custom_httpx_client(verify_ssl=certifi.where())
     kwargs = mock_async_client.call_args.kwargs
-    assert kwargs["verify"] == "/tmp/cert.pem"  # noqa: S108
+    assert kwargs["verify"].cert_store_stats()["x509_ca"] > 0
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf", "invalid"])
