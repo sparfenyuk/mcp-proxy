@@ -11,8 +11,13 @@ from mcp import server, types
 from mcp.client.session import ClientSession
 from mcp.server.lowlevel.server import request_ctx
 from mcp.shared.exceptions import McpError
+from mcp.shared.session import ProgressFnT
 
 logger = logging.getLogger(__name__)
+
+_ResultT = t.TypeVar(
+    "_ResultT", types.GetPromptResult, types.ReadResourceResult, types.CompleteResult
+)
 
 
 def _with_structured_content_text(result: types.CallToolResult) -> types.CallToolResult:
@@ -32,6 +37,49 @@ def _with_structured_content_text(result: types.CallToolResult) -> types.CallToo
             },
         )
     return result
+
+
+def _progress_forwarder(progress_token: str | int | None) -> ProgressFnT | None:
+    """Return a callback relaying upstream progress to the client that sent ``progress_token``."""
+    if progress_token is None:
+        return None
+
+    # Get request context to access server session for progress forwarding
+    ctx = request_ctx.get()
+
+    # Note: The callback receives individual parameters, not a
+    # ProgressNotificationParams object
+    async def forward_progress(progress: float, total: float | None, message: str | None) -> None:
+        # Forward progress notification back to parent via server session
+        await ctx.session.send_progress_notification(
+            progress_token=progress_token,
+            progress=progress,
+            total=total,
+            message=message,
+            related_request_id=str(ctx.request_id),
+        )
+
+    return forward_progress
+
+
+async def _forward_request(
+    remote_app: ClientSession,
+    req: types.GetPromptRequest | types.ReadResourceRequest | types.CompleteRequest,
+    result_type: type[_ResultT],
+) -> types.ServerResult:
+    """Forward a request with its ``_meta``, which the typed ``ClientSession`` methods drop.
+
+    ``req`` must be built from the received params: the received request itself also holds the
+    client's JSON-RPC id.
+    """
+    meta = req.params.meta
+    result = await remote_app.send_request(
+        types.ClientRequest(req),
+        result_type,
+        # The SDK replaces the client's progress token with one unique to the upstream session
+        progress_callback=_progress_forwarder(meta.progressToken if meta else None),
+    )
+    return types.ServerResult(result)
 
 
 async def create_proxy_server(remote_app: ClientSession) -> server.Server[object]:  # noqa: C901, PLR0915
@@ -57,8 +105,9 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
         app.request_handlers[types.ListPromptsRequest] = _list_prompts
 
         async def _get_prompt(req: types.GetPromptRequest) -> types.ServerResult:
-            result = await remote_app.get_prompt(req.params.name, req.params.arguments)
-            return types.ServerResult(result)
+            return await _forward_request(
+                remote_app, types.GetPromptRequest(params=req.params), types.GetPromptResult
+            )
 
         app.request_handlers[types.GetPromptRequest] = _get_prompt
 
@@ -80,8 +129,9 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
         app.request_handlers[types.ListResourceTemplatesRequest] = _list_resource_templates
 
         async def _read_resource(req: types.ReadResourceRequest) -> types.ServerResult:
-            result = await remote_app.read_resource(req.params.uri)
-            return types.ServerResult(result)
+            return await _forward_request(
+                remote_app, types.ReadResourceRequest(params=req.params), types.ReadResourceResult
+            )
 
         app.request_handlers[types.ReadResourceRequest] = _read_resource
 
@@ -127,36 +177,12 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
 
                 # Only set up progress forwarding if progressToken is present
                 progress_token = meta_dict.get("progressToken") if meta_dict else None
-                progress_callback = None
-
-                if progress_token is not None:
-                    # Get request context to access server session for progress forwarding
-                    ctx = request_ctx.get()
-
-                    # Create progress forwarder callback
-                    # Note: The callback receives individual parameters, not a
-                    # ProgressNotificationParams object
-                    async def progress_forwarder(
-                        progress: float,
-                        total: float | None,
-                        message: str | None,
-                    ) -> None:
-                        # Forward progress notification back to parent via server session
-                        await ctx.session.send_progress_notification(
-                            progress_token=progress_token,
-                            progress=progress,
-                            total=total,
-                            message=message,
-                            related_request_id=str(ctx.request_id),
-                        )
-
-                    progress_callback = progress_forwarder
 
                 result = await remote_app.call_tool(
                     req.params.name,
                     (req.params.arguments or {}),
                     meta=meta_dict,
-                    progress_callback=progress_callback,
+                    progress_callback=_progress_forwarder(progress_token),
                 )
                 return types.ServerResult(_with_structured_content_text(result))
             except McpError:
@@ -184,12 +210,9 @@ async def create_proxy_server(remote_app: ClientSession) -> server.Server[object
     if capabilities.completions is not None:
 
         async def _complete(req: types.CompleteRequest) -> types.ServerResult:
-            result = await remote_app.complete(
-                req.params.ref,
-                req.params.argument.model_dump(),
-                context_arguments=req.params.context.arguments if req.params.context else None,
+            return await _forward_request(
+                remote_app, types.CompleteRequest(params=req.params), types.CompleteResult
             )
-            return types.ServerResult(result)
 
         app.request_handlers[types.CompleteRequest] = _complete
 
