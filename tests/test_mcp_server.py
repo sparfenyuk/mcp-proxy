@@ -1121,7 +1121,7 @@ async def test_run_mcp_server_with_default_server(
     """Test run_mcp_server with a default server configuration."""
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,
@@ -1182,7 +1182,7 @@ async def test_run_mcp_server_with_named_servers(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,
@@ -1243,7 +1243,7 @@ async def test_run_mcp_server_with_cors_middleware(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("mcp_proxy.mcp_server.Starlette") as mock_starlette,
@@ -1289,7 +1289,7 @@ async def test_run_mcp_server_custom_expose_headers(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("mcp_proxy.mcp_server.Starlette") as mock_starlette,
@@ -1332,7 +1332,7 @@ async def test_run_mcp_server_debug_mode(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("mcp_proxy.mcp_server.Starlette") as mock_starlette,
@@ -1373,7 +1373,7 @@ async def test_run_mcp_server_stateless_mode(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,
@@ -1423,7 +1423,7 @@ async def test_run_mcp_server_wires_elicitation_when_the_stream_stays_open(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,
@@ -1454,7 +1454,7 @@ async def test_run_mcp_server_uvicorn_config(
     """Test run_mcp_server creates correct uvicorn configuration."""
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Config") as mock_uvicorn_config,
@@ -1507,7 +1507,7 @@ async def test_run_mcp_server_global_status_updates(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,
@@ -1569,7 +1569,7 @@ async def test_run_mcp_server_endpoint_url_logging(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,
@@ -1710,7 +1710,7 @@ async def test_run_mcp_server_exception_handling(
     """Test run_mcp_server handles exceptions properly."""
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession"),
+        patch("mcp_proxy.mcp_server.ProxyClientSession"),
     ):
         # Setup mocks to raise an exception
         mock_stdio_client.side_effect = Exception("Connection failed")
@@ -1732,7 +1732,7 @@ async def test_run_mcp_server_both_default_and_named_servers(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,
@@ -2172,7 +2172,7 @@ async def test_named_startup_does_not_skip_unsupported_or_cleanup_errors(
 
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
-        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.ProxyClientSession") as mock_client_session,
         patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
         patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
         patch("uvicorn.Server") as mock_uvicorn_server,

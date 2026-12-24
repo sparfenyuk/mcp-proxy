@@ -18,7 +18,6 @@ from urllib.parse import SplitResult, urlsplit
 
 import anyio
 import uvicorn
-from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server import Server as MCPServerSDK  # Renamed to avoid conflict
 from mcp.server.sse import SseServerTransport
@@ -33,6 +32,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import Receive, Scope, Send
 
+from .client_session import ProxyClientSession
 from .proxy_server import ElicitationRouter, create_proxy_server
 
 logger = logging.getLogger(__name__)
@@ -620,7 +620,7 @@ async def _prepare_stdio_server_routes(
     # delivered would turn a server's non-interactive fallback into a hang.
     elicitation_router = ElicitationRouter() if not settings.json_response else None
     session = await stack.enter_async_context(
-        ClientSession(*stdio_streams, elicitation_callback=elicitation_router),
+        ProxyClientSession(*stdio_streams, elicitation_callback=elicitation_router),
     )
     stdio_exit.startup_stage = "initialize"
     with anyio.fail_after(settings.initialization_timeout):
