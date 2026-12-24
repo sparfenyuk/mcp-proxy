@@ -19,27 +19,41 @@ from mcp_proxy.proxy_server import create_proxy_server
 
 
 async def test_cancelled_tool_call_is_cancelled_on_the_proxied_server() -> None:
-    """A client's notifications/cancelled reaches the server behind the proxy."""
+    """A client's notifications/cancelled reaches the server behind the proxy.
+
+    Two calls are in flight and only the cancelled one is cancelled upstream, where the
+    proxy's request ids run one ahead of the client's.
+    """
     upstream: Server[object] = Server("upstream")
-    started = anyio.Event()
-    cancelled = anyio.Event()
+    started = {"a": anyio.Event(), "b": anyio.Event()}
+    a_cancelled = anyio.Event()
+    release_b = anyio.Event()
+    cancelled: list[str] = []
 
     @upstream.list_tools()  # type: ignore[no-untyped-call,misc]
     async def list_tools() -> list[types.Tool]:
         return [types.Tool(name="wait", inputSchema={"type": "object"})]
 
     @upstream.call_tool()  # type: ignore[misc]
-    async def call_tool(_name: str, _arguments: dict[str, object]) -> list[types.Content]:
-        started.set()
+    async def call_tool(_name: str, arguments: dict[str, object]) -> list[types.Content]:
+        key = str(arguments["key"])
+        started[key].set()
         try:
-            await anyio.sleep_forever()
-        finally:
-            cancelled.set()
-        return []
+            if key == "a":
+                await anyio.sleep_forever()
+            await release_b.wait()
+        except anyio.get_cancelled_exc_class():
+            cancelled.append(key)
+            a_cancelled.set()
+            raise
+        return [types.TextContent(type="text", text=key)]
 
-    async def call(session: ClientSession, name: str) -> None:
+    results: dict[str, str] = {}
+
+    async def call(session: ClientSession, key: str) -> None:
         with suppress(McpError):
-            await session.call_tool(name, {})
+            result = await session.call_tool("wait", {"key": key})
+            results[key] = result.content[0].text  # type: ignore[union-attr]
 
     async with (
         create_client_server_memory_streams() as (client_streams, server_streams),
@@ -50,24 +64,30 @@ async def test_cancelled_tool_call_is_cancelled_on_the_proxied_server() -> None:
         )
         async with ProxyClientSession(*client_streams) as remote:
             proxy = await create_proxy_server(remote)
+            await remote.send_ping()  # the proxy's ids towards upstream now run one ahead
             async with (
                 create_connected_server_and_client_session(proxy) as session,
                 anyio.create_task_group() as calls,
             ):
-                request_id = session._request_id
-                calls.start_soon(call, session, "wait")
                 with anyio.fail_after(5):
-                    await started.wait()
+                    request_a = session._request_id
+                    calls.start_soon(call, session, "a")
+                    await started["a"].wait()
+                    calls.start_soon(call, session, "b")
+                    await started["b"].wait()
                     await session.send_notification(
                         types.ClientNotification(
                             types.CancelledNotification(
-                                params=types.CancelledNotificationParams(requestId=request_id),
+                                params=types.CancelledNotificationParams(requestId=request_a),
                             ),
                         ),
                     )
-                    await cancelled.wait()
-                calls.cancel_scope.cancel()
+                    await a_cancelled.wait()
+                    release_b.set()
         upstream_task.cancel_scope.cancel()
+
+    assert cancelled == ["a"]
+    assert results == {"b": "b"}
 
 
 async def test_cancelled_initialize_is_not_cancelled_upstream() -> None:
