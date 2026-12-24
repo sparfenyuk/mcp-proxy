@@ -1150,6 +1150,8 @@ async def test_run_mcp_server_with_default_server(
             mock_proxy,
             stateless_instance=mock_settings.stateless,
             json_response=mock_settings.json_response,
+            session_idle_timeout=mock_settings.session_idle_timeout,
+            max_sessions=mock_settings.max_sessions,
         )
         mock_logger.info.assert_any_call(
             "Setting up default server: %s %s",
@@ -1397,6 +1399,8 @@ async def test_run_mcp_server_stateless_mode(
             mock_proxy,
             stateless_instance=True,
             json_response=stateless_settings.json_response,
+            session_idle_timeout=stateless_settings.session_idle_timeout,
+            max_sessions=stateless_settings.max_sessions,
         )
 
 
