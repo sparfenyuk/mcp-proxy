@@ -16,6 +16,7 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.message import SessionMessage
 
+from .client_session import ProxyClientSession
 from .httpx_client import custom_httpx_client
 from .proxy_server import create_proxy_server
 from .reconnecting_session import ReconnectingClientSession, SessionObserver
@@ -151,7 +152,7 @@ async def run_streamablehttp_client(
                     verify_ssl=verify_ssl,
                 ),
             ) as (read, write, _),
-            ClientSession(
+            ProxyClientSession(
                 cast(
                     "MemoryObjectReceiveStream[SessionMessage | Exception]",
                     _ObservedInput(read, observer),

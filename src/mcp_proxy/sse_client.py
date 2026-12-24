@@ -4,9 +4,9 @@ from functools import partial
 from typing import Any
 
 import httpx
-from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 
+from .client_session import ProxyClientSession
 from .httpx_client import custom_httpx_client
 from .proxy_server import create_proxy_server
 from .stdio import stdio_client_lifespan
@@ -35,7 +35,7 @@ async def run_sse_client(
             auth=auth,
             httpx_client_factory=partial(custom_httpx_client, verify_ssl=verify_ssl),
         ) as streams,
-        ClientSession(*streams) as session,
+        ProxyClientSession(*streams) as session,
     ):
         app = await create_proxy_server(session)
         await app.run(
