@@ -46,6 +46,11 @@ _ORIGIN_REJECTION_STATUS: Final[int] = 403
 _BEARER_TOKEN_CHARS: Final[bytes] = (
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/"
 )
+_AUTHORITY_HEADER_NAMES: Final[frozenset[bytes]] = frozenset({b"host", b"origin"})
+_ASCII_LOWER: Final[dict[int, int]] = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
 
 
 def _default_expose_headers() -> list[str]:
@@ -65,6 +70,30 @@ class MCPServerSettings:
     allowed_hosts: list[str] | None = None
     initialization_timeout: float | None = None
     auth_bearer_token: str | None = None
+
+
+def _canonical_authority(value: str) -> str:
+    """Lowercase an Origin or Host authority value.
+
+    URI schemes and host names compare ASCII case-insensitively (RFC 9110 §4.2.3, RFC 6454 §4),
+    and Origin/Host entries carry nothing else that is case-sensitive.
+    """
+    return value.translate(_ASCII_LOWER)
+
+
+def _canonical_authority_headers(
+    headers: list[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    """Return headers with ASCII-lowercased Host and Origin values, reusing them when unchanged."""
+    if all(
+        name.lower() not in _AUTHORITY_HEADER_NAMES or value == value.lower()
+        for name, value in headers
+    ):
+        return headers
+    return [
+        (name, value.lower()) if name.lower() in _AUTHORITY_HEADER_NAMES else (name, value)
+        for name, value in headers
+    ]
 
 
 def _valid_bearer_token_bytes(token: bytes) -> bool:
@@ -174,7 +203,7 @@ def _configured_bind_authorities(
     settings: MCPServerSettings,
 ) -> tuple[list[str], list[str]]:
     """Return Host and Origin entries implied by one concrete bind address."""
-    bind_host = settings.bind_host.strip("[]")
+    bind_host = _canonical_authority(settings.bind_host.strip("[]"))
     if bind_host in _WILDCARD_BIND_HOSTS:
         return [], []
 
@@ -200,7 +229,7 @@ def _configured_allowed_hosts(hosts: list[str] | None) -> list[str]:
         if not _valid_authority(host, allow_wildcard_port=True):
             message = f"Invalid allowed Host authority: {host!r}"
             raise ValueError(message)
-        allowed_hosts.append(host)
+        allowed_hosts.append(_canonical_authority(host))
     return allowed_hosts
 
 
@@ -212,8 +241,9 @@ def _configured_allowed_origins(
         if origin not in {"*", "null"} and not _valid_origin(origin):
             message = f"Invalid allowed Origin: {origin!r}"
             raise ValueError(message)
-        if origin not in allowed_origins:
-            allowed_origins.append(origin)
+        canonical_origin = _canonical_authority(origin)
+        if canonical_origin not in allowed_origins:
+            allowed_origins.append(canonical_origin)
     return allowed_origins
 
 
@@ -283,6 +313,11 @@ class _TransportSecurityAdapter:
             return None
 
         headers = scope.get("headers", [])
+        canonical_headers = _canonical_authority_headers(headers)
+        if canonical_headers is not headers:
+            # Downstream CORS and SDK checks compare exact strings; hand them canonical values.
+            scope = {**scope, "headers": canonical_headers}
+            headers = canonical_headers
         hosts, origins = _authority_headers(headers)
         rejection_status = _authority_rejection_status(hosts, origins)
         if rejection_status == _HOST_REJECTION_STATUS:
@@ -768,7 +803,9 @@ async def _serve_mcp_server(
             middleware.append(
                 Middleware(
                     CORSMiddleware,
-                    allow_origins=mcp_settings.allow_origins,
+                    allow_origins=[
+                        _canonical_authority(origin) for origin in mcp_settings.allow_origins
+                    ],
                     allow_methods=["*"],
                     allow_headers=["*"],
                     expose_headers=mcp_settings.expose_headers,
