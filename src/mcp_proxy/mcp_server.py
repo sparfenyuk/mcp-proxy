@@ -65,6 +65,9 @@ class MCPServerSettings:
     allowed_hosts: list[str] | None = None
     initialization_timeout: float | None = None
     auth_bearer_token: str | None = None
+    # Appended rather than placed next to `stateless` so that existing positional
+    # construction of this dataclass keeps working.
+    json_response: bool = True
 
 
 def _valid_bearer_token_bytes(token: bytes) -> bool:
@@ -387,6 +390,7 @@ def create_single_instance_routes(
     mcp_server_instance: MCPServerSDK[object],
     *,
     stateless_instance: bool,
+    json_response: bool = True,
 ) -> tuple[list[BaseRoute], StreamableHTTPSessionManager]:  # Return the manager itself
     """Create Starlette routes and the HTTP session manager for a single MCP server instance."""
     logger.debug(
@@ -398,7 +402,7 @@ def create_single_instance_routes(
     http_session_manager = StreamableHTTPSessionManager(
         app=mcp_server_instance,
         event_store=None,
-        json_response=True,
+        json_response=json_response,
         stateless=stateless_instance,
     )
 
@@ -585,6 +589,7 @@ async def _prepare_stdio_server_routes(
     instance_routes, http_manager = create_single_instance_routes(
         proxy,
         stateless_instance=settings.stateless,
+        json_response=settings.json_response,
     )
     stdio_exit.startup_stage = "manager"
     await stack.enter_async_context(http_manager.run())
