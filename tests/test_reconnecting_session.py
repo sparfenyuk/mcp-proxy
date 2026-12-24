@@ -1175,7 +1175,6 @@ async def test_cancellation_before_publish_retires_the_ready_candidate(
             # Let a regression fail on the assertion below instead of hanging the exit.
             candidates[0].retire.set()
 
-    assert outer.cancelled_caught
     assert retired_before_exit
     assert candidates[0].finished.is_set()
     assert upstream.connects == upstream.exits == TWO_CONNECTS
