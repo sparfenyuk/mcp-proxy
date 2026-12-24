@@ -346,6 +346,9 @@ class ReconnectingClientSession:
         finally:
             if candidate is not None and self._pending_connection is candidate:
                 self._pending_connection = None
+                # Unpublished, so __aexit__ will not find it: retire it here, or a ready
+                # candidate (shielded once established) would wait for retire forever.
+                candidate.retire.set()
 
     async def _finish_replacement(self, attempt: _Attempt) -> None:
         """Resolve every waiter after the attempt has succeeded, failed or stopped."""
@@ -406,21 +409,27 @@ class ReconnectingClientSession:
             connection.finished.set()
             return
         try:
-            async with self._connect(connection.observer) as session:
-                initialize_result = await session.initialize()
-                connection.observer.establish()
-                handshake = initialize_result.model_dump(mode="json")
-                if self._baseline_handshake is None:
-                    self._baseline_handshake = handshake
-                elif handshake != self._baseline_handshake:
-                    connection.error = _HandshakeChangedError(_HANDSHAKE_CHANGED)
-                    connection.ready.set()
-                    return
+            with anyio.CancelScope() as generation:
+                async with self._connect(connection.observer) as session:
+                    initialize_result = await session.initialize()
+                    connection.observer.establish()
+                    handshake = initialize_result.model_dump(mode="json")
+                    if self._baseline_handshake is None:
+                        self._baseline_handshake = handshake
+                    elif handshake != self._baseline_handshake:
+                        connection.error = _HandshakeChangedError(_HANDSHAKE_CHANGED)
+                        connection.ready.set()
+                        return
 
-                connection.session = session
-                connection.initialize_result = initialize_result
-                connection.ready.set()
-                await connection.retire.wait()
+                    connection.session = session
+                    connection.initialize_result = initialize_result
+                    connection.ready.set()
+                    # Once established, a generation ends when it is retired or its transport
+                    # fails, not when the caller is cancelled: on stdin EOF the stdio lifespan
+                    # cancels everything around this wrapper, and that would cancel the session
+                    # DELETE on the way out before __aexit__ retires the generation.
+                    generation.shield = True
+                    await connection.retire.wait()
         except BaseException as exc:
             if not connection.ready.is_set():
                 connection.error = exc
