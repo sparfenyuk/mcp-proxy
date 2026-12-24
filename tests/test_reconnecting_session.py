@@ -904,6 +904,41 @@ async def test_external_cancellation_during_exit_completes_bounded_delete() -> N
     assert upstream.owner_entries == upstream.owner_exits
 
 
+async def test_external_cancellation_before_exit_completes_bounded_delete() -> None:
+    """A cancellation that arrives while the wrapper is open still lets the DELETE finish.
+
+    This is what stdin EOF does: the stdio lifespan cancels everything around the wrapper,
+    so the owner task must not be cancelled before ``__aexit__`` retires it.
+    """
+    upstream = FakeUpstream()
+    delete_started = anyio.Event()
+    release_delete = anyio.Event()
+    delete_completed = anyio.Event()
+    connect = bounded_delete_factory(upstream, delete_started, release_delete, delete_completed)
+    outer = anyio.CancelScope()
+
+    async def release_after_delete_starts() -> None:
+        await delete_started.wait()
+        await anyio.lowlevel.checkpoint()
+        release_delete.set()
+
+    with anyio.fail_after(LIFECYCLE_TIMEOUT):
+        async with anyio.create_task_group() as controllers:
+            controllers.start_soon(release_after_delete_starts)
+            with outer:
+                async with open_wrapper(connect) as wrapper:
+                    assert await wrapper.list_tools() == OK
+                    outer.cancel()
+                    await anyio.sleep_forever()
+            controllers.cancel_scope.cancel()
+
+    assert outer.cancelled_caught
+    assert delete_started.is_set()
+    assert delete_completed.is_set()
+    assert upstream.connects == upstream.exits == ONE_CONNECT
+    assert upstream.owner_entries == upstream.owner_exits
+
+
 async def test_finished_transport_owner_rejects_later_operation() -> None:
     """A finished owner with a retained session cannot admit another call."""
     crash_transport = anyio.Event()

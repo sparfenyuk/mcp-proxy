@@ -22,6 +22,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server as sdk_stdio_server
 from mcp.shared.message import SessionMessage
 from sse_starlette.sse import AppStatus
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mcp_proxy import stdio as stdio_module
 from tests.test_mcp_server import BackgroundServer, create_starlette_app
@@ -824,3 +825,81 @@ async def test_stdin_eof_after_initialize(
             if process.returncode is None:
                 process.kill()
                 await process.communicate()
+
+
+class _RequestLog:
+    """Record the method and session id of every HTTP request an ASGI app receives."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        """Wrap ``app``."""
+        self.app = app
+        self.requests: list[tuple[str, str | None]] = []
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Note the request, then pass it on unchanged."""
+        if scope["type"] == "http":
+            session_id = dict(scope["headers"]).get(b"mcp-session-id")
+            self.requests.append((scope["method"], session_id.decode() if session_id else None))
+        await self.app(scope, receive, send)
+
+
+@pytest.mark.parametrize("pending_request", [False, True])
+async def test_stdin_eof_ends_the_upstream_session(
+    pending_request: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On stdin EOF the Streamable HTTP session is ended with a DELETE before exit."""
+    monkeypatch.setattr(AppStatus, "should_exit", False)
+    monkeypatch.setattr(AppStatus, "enable_automatic_graceful_drain", False)
+    remote: Server[object] = Server("lifecycle-test")
+    requested = asyncio.Event()
+
+    @remote.list_tools()  # type: ignore[no-untyped-call,misc]
+    async def list_tools() -> list[types.Tool]:
+        requested.set()
+        await asyncio.Event().wait()
+        return []
+
+    app = _RequestLog(create_starlette_app(remote))
+    server = BackgroundServer(uvicorn.Config(app, port=0, log_level="error"))
+    async with server.run_in_background():
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "mcp_proxy",
+            "--transport",
+            "streamablehttp",
+            server.url + "/mcp",
+            env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            assert process.stdin is not None
+            assert process.stdout is not None
+            process.stdin.write(
+                b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+                b'{"protocolVersion":"2025-11-25","capabilities":{},'
+                b'"clientInfo":{"name":"test","version":"1"}}}\n',
+            )
+            await process.stdin.drain()
+            response = json.loads(await asyncio.wait_for(process.stdout.readline(), timeout=10))
+            assert response["id"] == 1
+            process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            if pending_request:
+                process.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+                await process.stdin.drain()
+                await asyncio.wait_for(requested.wait(), timeout=10)
+            process.stdin.close()
+            _, stderr = await asyncio.wait_for(process.communicate(), timeout=10)
+            assert process.returncode == 0, stderr.decode()
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.communicate()
+
+    sessions = {session for method, session in app.requests if method == "POST" and session}
+    deletes = [session for method, session in app.requests if method == "DELETE"]
+    assert len(sessions) == 1, app.requests
+    assert deletes == list(sessions), app.requests
