@@ -346,6 +346,9 @@ class ReconnectingClientSession:
         finally:
             if candidate is not None and self._pending_connection is candidate:
                 self._pending_connection = None
+                # Unpublished, so __aexit__ will not find it: retire it here, or a ready
+                # candidate (shielded once established) would wait for retire forever.
+                candidate.retire.set()
 
     async def _finish_replacement(self, attempt: _Attempt) -> None:
         """Resolve every waiter after the attempt has succeeded, failed or stopped."""
