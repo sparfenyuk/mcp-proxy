@@ -620,7 +620,7 @@ wheels = [
 
 [[package]]
 name = "mcp-proxy"
-version = "0.15.4"
+version = "0.16.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
