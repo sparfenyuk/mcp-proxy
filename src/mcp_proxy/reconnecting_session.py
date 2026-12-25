@@ -2,7 +2,7 @@
 
 """Recover a lost upstream session only before a later explicit operation."""
 
-import copy
+import json
 import logging
 import typing as t
 from contextlib import AbstractAsyncContextManager
@@ -14,6 +14,7 @@ import anyio
 import httpx2
 from mcp import types
 from mcp.client.session import ClientSession
+from mcp.shared.dispatcher import ProgressFnT
 
 if t.TYPE_CHECKING:
     from typing import Self
@@ -31,13 +32,31 @@ _STATEFUL_METHODS = frozenset({"subscribe_resource", "unsubscribe_resource", "se
 _PROGRESS_METHOD = "send_progress_notification"
 
 
+async def list_tools_with_progress(
+    session: ClientSession,
+    params: types.PaginatedRequestParams,
+    callback: ProgressFnT,
+) -> types.ListToolsResult:
+    """Keep the SDK schema cache on the session that served this page."""
+    if isinstance(session, ReconnectingClientSession):
+        # Dispatch inside the lease so a reconnect cannot move the update to another session.
+        page: types.ListToolsResult = await session.list_tools_with_progress(params, callback)
+        return page
+    result = await session.send_request(
+        types.ListToolsRequest(params=params), types.ListToolsResult, progress_callback=callback
+    )
+    # SDK 2.4 list_tools does not accept progress_callback. Mirror its cache update.
+    complete = params.cursor is None and result.next_cursor is None
+    return session._absorb_tool_listing(result, complete=complete)  # noqa: SLF001
+
+
 class SessionObserver:
     """Mark an established generation lost only after its own POST returns 404."""
 
     def __init__(self) -> None:
         """Create fresh response-hook state for one upstream generation."""
         self.lost = anyio.Event()
-        self.handshake: dict[str, t.Any] | None = None
+        self.handshake: str | None = None
         self._initialized = False
         self._candidate_session_id: str | None = None
         self._established_session_id: str | None = None
@@ -70,7 +89,8 @@ class SessionObserver:
         ):
             result = message.result
             if {"protocolVersion", "serverInfo", "capabilities"} <= result.keys():
-                self.handshake = copy.deepcopy(result)
+                # Dict equality conflates JSON booleans and numbers such as true and 1.
+                self.handshake = json.dumps(result, sort_keys=True)
 
     def establish(self) -> None:
         """Enable loss detection after the complete SDK initialization succeeds."""
@@ -126,7 +146,7 @@ class ReconnectingClientSession:
         self._lock: anyio.Lock | None = None
         self._attempt: _Attempt | None = None
         self._pending_connection: _Connection | None = None
-        self._baseline_handshake: dict[str, t.Any] | None = None
+        self._baseline_handshake: str | None = None
         self._permanent_error: str | None = None
         self._stateful_operations_used = False
         self._closing = False
@@ -238,6 +258,8 @@ class ReconnectingClientSession:
         try:
             if connection.session is None:
                 raise RuntimeError(_NOT_CONNECTED)
+            if name == "list_tools_with_progress":
+                return await list_tools_with_progress(connection.session, *args, **kwargs)
             return await getattr(connection.session, name)(*args, **kwargs)
         except (anyio.ClosedResourceError, anyio.BrokenResourceError):
             connection.observer.lost.set()

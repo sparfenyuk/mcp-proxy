@@ -1365,7 +1365,9 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "recovery-test", "version": "1"},
                     "instructions": "stable handshake",
-                    "vendorExtension": {"generation": len(sessions) if change_vendor else 1},
+                    "vendorExtension": {
+                        "generation": 1 if change_vendor and len(sessions) > 1 else True
+                    },
                 }
                 await respond(
                     writer,
@@ -1496,7 +1498,14 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
         )
         assert "result" in await wait_response(1)
         await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        await send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        await send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {"_meta": {"progressToken": 0}},
+            }
+        )
         assert "result" in await wait_response(2)
         await send(
             {

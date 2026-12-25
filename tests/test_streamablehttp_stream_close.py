@@ -2,6 +2,8 @@
 
 """Observe upstream closure through public memory-stream operations."""
 
+import json
+
 import anyio
 import pytest
 from mcp import types
@@ -62,5 +64,5 @@ async def test_initialize_capture_stops_without_a_session_id() -> None:
         later = {**wire, "vendorExtension": {"generation": 2}}
         await send.send(SessionMessage(types.JSONRPCResponse(jsonrpc="2.0", id=1, result=later)))
         await observed.receive()
-        assert observer.handshake == wire
+        assert observer.handshake == json.dumps(wire, sort_keys=True)
         assert not observer.lost.is_set()

@@ -131,6 +131,38 @@ def server_can_list_tools(server: Server[object], tool: types.Tool) -> Server[ob
     return server
 
 
+@pytest.mark.parametrize("with_progress", [False, True])
+async def test_listed_tool_does_not_relist_after_execution(
+    server: Server[object], tool: types.Tool, with_progress: bool
+) -> None:
+    """A completed tool call must not depend on a second successful listing."""
+    requests: list[str] = []
+
+    @lists_tools(server)
+    async def list_tools() -> list[types.Tool]:
+        requests.append("list")
+        return [tool]
+
+    @calls_tool(server)
+    async def call_tool(name: str, _arguments: dict[str, t.Any]) -> list[types.TextContent]:
+        requests.append(name)
+        return [types.TextContent(type="text", text="submitted")]
+
+    async with proxy(server) as session:
+        await session.send_request(
+            types.ListToolsRequest(params=types.PaginatedRequestParams()),
+            types.ListToolsResult,
+            progress_callback=AsyncMock() if with_progress else None,
+        )
+        result = await session.send_request(
+            types.CallToolRequest(params=types.CallToolRequestParams(name=tool.name)),
+            types.CallToolResult,
+        )
+        assert not result.is_error
+
+    assert requests == ["list", tool.name]
+
+
 @pytest.mark.parametrize("cursor", ["8", ""])
 async def test_list_tools_pagination(
     session_generator: SessionContextManager,

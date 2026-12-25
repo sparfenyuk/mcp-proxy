@@ -17,6 +17,8 @@ from mcp.server import ServerRequestContext
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
 
+from .reconnecting_session import list_tools_with_progress
+
 logger = logging.getLogger(__name__)
 
 
@@ -221,8 +223,6 @@ async def create_proxy_server(  # noqa: C901
 
         app.add_request_handler("prompts/list", types.PaginatedRequestParams, _list_prompts)
 
-    if capabilities.prompts:
-
         async def _get_prompt(
             ctx: ServerRequestContext[t.Any],
             params: types.GetPromptRequestParams,
@@ -248,8 +248,6 @@ async def create_proxy_server(  # noqa: C901
 
         app.add_request_handler("resources/list", types.PaginatedRequestParams, _list_resources)
 
-    if capabilities.resources:
-
         async def _list_resource_templates(
             ctx: ServerRequestContext[t.Any],
             params: types.PaginatedRequestParams,
@@ -264,8 +262,6 @@ async def create_proxy_server(  # noqa: C901
         app.add_request_handler(
             "resources/templates/list", types.PaginatedRequestParams, _list_resource_templates
         )
-
-    if capabilities.resources:
 
         async def _read_resource(
             ctx: ServerRequestContext[t.Any],
@@ -303,8 +299,6 @@ async def create_proxy_server(  # noqa: C901
             "resources/subscribe", types.SubscribeRequestParams, _subscribe_resource
         )
 
-    if capabilities.resources and capabilities.resources.subscribe:
-
         async def _unsubscribe_resource(
             ctx: ServerRequestContext[t.Any],
             params: types.UnsubscribeRequestParams,
@@ -321,27 +315,18 @@ async def create_proxy_server(  # noqa: C901
 
         async def _list_tools(
             ctx: ServerRequestContext[t.Any],
-            params: types.PaginatedRequestParams,
+            params: types.PaginatedRequestParams | None,
         ) -> types.ListToolsResult:
-            return await _forward_request(
-                remote_app, ctx, types.ListToolsRequest(params=params), types.ListToolsResult
-            )
+            if params is None:
+                return await remote_app.list_tools()
+            meta = _remote_meta(params.meta)
+            params = params.model_copy(update={"meta": meta})
+            callback = _progress_forwarder(ctx, meta.get("progress_token") if meta else None)
+            if callback is None:
+                return await remote_app.list_tools(params=params)
+            return await list_tools_with_progress(remote_app, params, callback)
 
         app.add_request_handler("tools/list", types.PaginatedRequestParams, _list_tools)
-
-    if capabilities.completions is not None:
-
-        async def _complete(
-            ctx: ServerRequestContext[t.Any],
-            params: types.CompleteRequestParams,
-        ) -> types.CompleteResult:
-            return await _forward_request(
-                remote_app, ctx, types.CompleteRequest(params=params), types.CompleteResult
-            )
-
-        app.add_request_handler("completion/complete", types.CompleteRequestParams, _complete)
-
-    if capabilities.tools:
 
         async def _call_tool(
             ctx: ServerRequestContext[t.Any],
@@ -373,6 +358,18 @@ async def create_proxy_server(  # noqa: C901
                 )
 
         app.add_request_handler("tools/call", types.CallToolRequestParams, _call_tool)
+
+    if capabilities.completions is not None:
+
+        async def _complete(
+            ctx: ServerRequestContext[t.Any],
+            params: types.CompleteRequestParams,
+        ) -> types.CompleteResult:
+            return await _forward_request(
+                remote_app, ctx, types.CompleteRequest(params=params), types.CompleteResult
+            )
+
+        app.add_request_handler("completion/complete", types.CompleteRequestParams, _complete)
 
     async def _send_progress_notification(
         _ctx: ServerRequestContext[t.Any],
