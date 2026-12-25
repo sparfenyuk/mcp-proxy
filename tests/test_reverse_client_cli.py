@@ -22,13 +22,14 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server import Server
 from mcp.server.sse import SseServerTransport
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from sse_starlette.sse import AppStatus
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from tests.in_memory import calls_tool, lists_tools
-from tests.test_mcp_server import BackgroundServer
+from tests.test_mcp_server import BackgroundServer, _isolated_sse_server_lifetime
 
 CLIENT_SECRET = "cli-client-secret"  # noqa: S105
 LARGE_RESULT_SIZE = 2 * 1024 * 1024
@@ -85,8 +86,16 @@ class Upstream:
         """Serve on a free port and yield the base URL."""
         config = uvicorn.Config(self.app, port=0, log_level="error", **tls)
         server = BackgroundServer(config)
-        async with self.manager.run(), server.run_in_background():
+        async with _isolated_sse_server_lifetime(), self.manager.run(), server.run_in_background():
             yield server.url.replace("http://", "https://") if tls else server.url
+
+
+async def test_upstream_isolates_sse_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A previous server's shutdown must not close this upstream's streams."""
+    monkeypatch.setattr(AppStatus, "should_exit", True)
+    async with Upstream().serve():
+        assert not AppStatus.should_exit
+    assert AppStatus.should_exit
 
 
 async def call_through_cli(
