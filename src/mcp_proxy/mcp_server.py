@@ -11,7 +11,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import FrameType
 from typing import Any, Final, Literal
 from urllib.parse import SplitResult, urlsplit
@@ -24,11 +24,11 @@ from mcp.server import Server as MCPServerSDK  # Renamed to avoid conflict
 from mcp.server.sse import SseServerTransport
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.requests import HTTPConnection, Request
+from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import Receive, Scope, Send
@@ -311,7 +311,7 @@ class _TransportSecurityAdapter:
 
         is_post = False
         response = await self.validator.validate_request(
-            HTTPConnection(validation_scope),
+            Request(validation_scope),
             is_post=is_post,
         )
         if response is not None:
@@ -360,14 +360,14 @@ class _BearerAuthMiddleware:
 
 # To store last activity for multiple servers if needed, though status endpoint is global for now.
 _global_status: dict[str, Any] = {
-    "api_last_activity": datetime.now(timezone.utc).isoformat(),
+    "api_last_activity": datetime.now(UTC).isoformat(),
     "active_sse_connections": 0,
     "server_instances": {},  # Could be used to store per-instance status later
 }
 
 
 def _update_global_activity() -> None:
-    _global_status["api_last_activity"] = datetime.now(timezone.utc).isoformat()
+    _global_status["api_last_activity"] = datetime.now(UTC).isoformat()
 
 
 class _ASGIEndpointAdapter:
@@ -454,7 +454,6 @@ def create_single_instance_routes(
                         read_stream,
                         write_stream,
                         mcp_server_instance.create_initialization_options(),
-                        stateless=stateless_instance,
                     )
                 finally:
                     _global_status["active_sse_connections"] -= 1
@@ -660,7 +659,7 @@ def _named_startup_failure_category(error: BaseException, stage: str) -> str | N
     if stage == "initialize":
         if isinstance(error, TimeoutError):
             return "initialization timeout"
-        if isinstance(error, McpError):
+        if isinstance(error, MCPError):
             return "initialization"
     return None
 

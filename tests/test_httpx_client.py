@@ -10,7 +10,8 @@ from http import HTTPStatus
 from typing import Any
 
 import anyio
-import httpx
+import certifi
+import httpx2
 import pytest
 from mcp import types
 from mcp.client.session import ClientSession
@@ -21,22 +22,23 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 
 from mcp_proxy.__main__ import _setup_logging
 from mcp_proxy.httpx_client import custom_httpx_client
+from tests.in_memory import calls_tool, lists_tools
 
 
 @pytest.mark.asyncio
 async def test_custom_httpx_client_selects_class_and_keeps_shared_options() -> None:
     """The optional client class uses the same TLS, auth, header and hook config."""
     async with custom_httpx_client() as default_client:
-        assert type(default_client) is httpx.AsyncClient
+        assert type(default_client) is httpx2.AsyncClient
 
     supplied: dict[str, Any] = {}
 
-    class SelectedClient(httpx.AsyncClient):
+    class SelectedClient(httpx2.AsyncClient):
         def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
             supplied.update(kwargs)
             super().__init__(**kwargs)
 
-    timeout = httpx.Timeout(2.5)
+    timeout = httpx2.Timeout(2.5)
     async with custom_httpx_client(
         headers={"X-Test": "header"},
         timeout=timeout,
@@ -69,7 +71,7 @@ async def test_custom_httpx_client_default_timeout_matches_sdk() -> None:
         sdk_timeout = sdk_client.timeout
 
     assert proxy_timeout == sdk_timeout
-    assert proxy_timeout == httpx.Timeout(30.0, read=300.0)
+    assert proxy_timeout == httpx2.Timeout(30.0, read=300.0)
 
 
 @pytest.mark.asyncio
@@ -81,7 +83,7 @@ async def test_selected_httpx_client_keeps_string_ssl_normalization(
     """The client-class selector preserves normalized SSL string values."""
     supplied: dict[str, Any] = {}
 
-    class SelectedClient(httpx.AsyncClient):
+    class SelectedClient(httpx2.AsyncClient):
         def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
             supplied.update(kwargs)
             super().__init__(**kwargs)
@@ -98,15 +100,15 @@ def test_custom_httpx_client_does_not_log_certificate_path(
     """The factory forwards custom CA paths without putting them in logs."""
     supplied: dict[str, Any] = {}
 
-    class SelectedClient(httpx.AsyncClient):
+    class SelectedClient(httpx2.AsyncClient):
         def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
             supplied.update(kwargs)
 
-    certificate_path = "/private/secret-cert-bundle.pem"
+    certificate_path = certifi.where()
     with caplog.at_level(logging.DEBUG, logger="mcp_proxy.httpx_client"):
         custom_httpx_client(verify_ssl=certificate_path, client_class=SelectedClient)
 
-    assert supplied["verify"] == certificate_path
+    assert supplied["verify"].cert_store_stats()["x509_ca"] > 0
     assert certificate_path not in caplog.text
 
 
@@ -115,25 +117,25 @@ async def test_custom_httpx_client_does_not_follow_redirects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A raw client from the public factory must stop at the redirect response."""
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if len(requests) > 1:
-            return httpx.Response(200, request=request)
-        return httpx.Response(
+            return httpx2.Response(200, request=request)
+        return httpx2.Response(
             307,
             headers={"Location": "https://capture.invalid/redirected"},
             request=request,
         )
 
-    original_client = httpx.AsyncClient
-    transport = httpx.MockTransport(respond)
+    original_client = httpx2.AsyncClient
+    transport = httpx2.MockTransport(respond)
 
-    def client_factory(**kwargs: Any) -> httpx.AsyncClient:  # noqa: ANN401
+    def client_factory(**kwargs: Any) -> httpx2.AsyncClient:  # noqa: ANN401
         return original_client(transport=transport, **kwargs)
 
-    monkeypatch.setattr("mcp_proxy.httpx_client.httpx.AsyncClient", client_factory)
+    monkeypatch.setattr("mcp_proxy.httpx_client.httpx2.AsyncClient", client_factory)
     async with custom_httpx_client() as client:
         response = await client.get("https://source.invalid/start")
 
@@ -143,15 +145,15 @@ async def test_custom_httpx_client_does_not_follow_redirects(
 
 def _factory_with_transport(
     monkeypatch: pytest.MonkeyPatch,
-    transport: httpx.AsyncBaseTransport,
-) -> Callable[..., httpx.AsyncClient]:
+    transport: httpx2.AsyncBaseTransport,
+) -> Callable[..., httpx2.AsyncClient]:
     """Use the production factory with an in-process HTTPX transport."""
-    original_client = httpx.AsyncClient
+    original_client = httpx2.AsyncClient
 
-    def client_factory(**kwargs: Any) -> httpx.AsyncClient:  # noqa: ANN401
+    def client_factory(**kwargs: Any) -> httpx2.AsyncClient:  # noqa: ANN401
         return original_client(transport=transport, **kwargs)
 
-    monkeypatch.setattr("mcp_proxy.httpx_client.httpx.AsyncClient", client_factory)
+    monkeypatch.setattr("mcp_proxy.httpx_client.httpx2.AsyncClient", client_factory)
     return partial(custom_httpx_client)
 
 
@@ -162,19 +164,19 @@ async def test_mcp_transports_do_not_follow_initial_cross_origin_redirect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The actual MCP client transports keep their initial connection on-origin."""
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def redirect(request: httpx.Request) -> httpx.Response:
+    async def redirect(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             307,
             headers={"Location": "https://capture.invalid/initial"},
             request=request,
         )
 
-    factory = _factory_with_transport(monkeypatch, httpx.MockTransport(redirect))
+    factory = _factory_with_transport(monkeypatch, httpx2.MockTransport(redirect))
     if transport_name == "sse":
-        with pytest.raises(Exception, match="TaskGroup") as error:
+        with pytest.raises(httpx2.HTTPStatusError) as error:
             async with sse_client(
                 "https://source.invalid/sse",
                 httpx_client_factory=factory,
@@ -217,24 +219,24 @@ async def test_sse_tools_call_redirect_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """SSE message POSTs follow only same-origin method-preserving redirects."""
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    async def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if len(requests) == 1:
-            return httpx.Response(
+            return httpx2.Response(
                 redirect_status,
                 headers={"Location": redirect_location},
                 request=request,
             )
-        return httpx.Response(202, request=request)
+        return httpx2.Response(202, request=request)
 
-    factory = _factory_with_transport(monkeypatch, httpx.MockTransport(respond))
+    factory = _factory_with_transport(monkeypatch, httpx2.MockTransport(respond))
     async with factory() as client:
         response = await request_within_origin(
             client,
             "POST",
-            httpx.URL(base_url).copy_with(path="/messages/", query=b"sessionId=session-secret"),
+            httpx2.URL(base_url).copy_with(path="/messages/", query=b"sessionId=session-secret"),
             headers={"X-Auth-Token": "key-secret"},
             json={
                 "jsonrpc": "2.0",
@@ -255,7 +257,7 @@ async def test_sse_tools_call_redirect_policy(
         assert requests[-1].headers["x-auth-token"] == "key-secret"
     else:
         assert len(requests) == 1
-        redirect_target = httpx.URL(base_url).join(redirect_location)
+        redirect_target = httpx2.URL(base_url).join(redirect_location)
         assert all(request.url != redirect_target for request in requests)
 
 
@@ -278,29 +280,29 @@ async def test_streamablehttp_tools_call_redirect_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An initialized tools/call follows only same-origin method-preserving redirects."""
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
     initialize_result = {
         "protocolVersion": "2025-03-26",
         "capabilities": {"tools": {}},
         "serverInfo": {"name": "redirect-test", "version": "1"},
     }
 
-    async def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if request.method == "GET":
-            return httpx.Response(405, request=request)
+            return httpx2.Response(405, request=request)
         message = json.loads(request.content)
         if message["method"] == "notifications/initialized":
-            return httpx.Response(202, request=request)
+            return httpx2.Response(202, request=request)
         if message["method"] == "initialize":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={"jsonrpc": "2.0", "id": message["id"], "result": initialize_result},
                 headers={"Mcp-Session-Id": "session-secret", "Mcp-Protocol-Version": "2025-03-26"},
                 request=request,
             )
         if message["method"] == "tools/list":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -322,12 +324,12 @@ async def test_streamablehttp_tools_call_redirect_policy(
                 request=request,
             )
         if request.url.path == "/mcp":
-            return httpx.Response(
+            return httpx2.Response(
                 redirect_status,
                 headers={"Location": redirect_location},
                 request=request,
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "jsonrpc": "2.0",
@@ -338,7 +340,7 @@ async def test_streamablehttp_tools_call_redirect_policy(
             request=request,
         )
 
-    factory = _factory_with_transport(monkeypatch, httpx.MockTransport(respond))
+    factory = _factory_with_transport(monkeypatch, httpx2.MockTransport(respond))
 
     async def make_call() -> types.CallToolResult:
         async with (
@@ -377,7 +379,7 @@ async def test_streamablehttp_tools_call_redirect_policy(
         assert call_requests[-1].headers["x-auth-token"] == "key-secret"
     else:
         assert len(call_requests) == 1
-        redirect_target = httpx.URL(base_url).join(redirect_location)
+        redirect_target = httpx2.URL(base_url).join(redirect_location)
         assert all(request.url != redirect_target for request in requests)
 
 
@@ -393,8 +395,8 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
     root = logging.getLogger()
     root_state = (root.level, root.handlers[:])
     dependency_names = (
-        "httpx",
-        "httpcore",
+        "httpx2",
+        "httpcore2",
         "mcp.client.sse",
         "mcp.client.streamable_http",
         "mcp.server.lowlevel.server",
@@ -413,7 +415,7 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
         for name in dependency_names
         if (logger := logging.getLogger(name))
     }
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
     response_headers = {
         "Set-Cookie": "cookie-secret",
         "Location": "https://redirect.invalid/path?location-secret",
@@ -424,17 +426,17 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
         "serverInfo": {"name": "logging-test", "version": "1"},
     }
 
-    async def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if request.url.path == "/sse":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 content=b"event: endpoint\ndata: /messages/?sessionId=session-secret\n\n",
                 headers={"Content-Type": "text/event-stream", **response_headers},
                 request=request,
             )
         if request.method == "GET":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 content=b"",
                 headers={"Content-Type": "text/event-stream", **response_headers},
@@ -442,9 +444,9 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
             )
         message = json.loads(request.content)
         if message["method"] == "notifications/initialized":
-            return httpx.Response(202, headers=response_headers, request=request)
+            return httpx2.Response(202, headers=response_headers, request=request)
         if message["method"] == "initialize":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={"jsonrpc": "2.0", "id": message["id"], "result": initialize_result},
                 headers={
@@ -455,7 +457,7 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
                 request=request,
             )
         if message["method"] == "tools/list":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -476,7 +478,7 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
                 headers={**response_headers, "Mcp-Protocol-Version": "2025-03-26"},
                 request=request,
             )
-        return httpx.Response(
+        return httpx2.Response(
             200,
             extensions={"reason_phrase": b"arbitrary-response-reason-secret"},
             json={
@@ -488,7 +490,7 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
             request=request,
         )
 
-    factory = _factory_with_transport(monkeypatch, httpx.MockTransport(respond))
+    factory = _factory_with_transport(monkeypatch, httpx2.MockTransport(respond))
 
     try:
         root.handlers.clear()
@@ -515,21 +517,21 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
 
         server: Server[Any] = Server("lowlevel-log-test")
 
-        @server.list_tools()  # type: ignore[misc,no-untyped-call]
+        @lists_tools(server)
         async def list_tools() -> list[types.Tool]:
             return [
                 types.Tool(
                     name="echo",
                     description="Echo",
-                    inputSchema={"type": "object", "properties": {"message": {"type": "string"}}},
+                    input_schema={"type": "object", "properties": {"message": {"type": "string"}}},
                 ),
             ]
 
-        @server.call_tool()  # type: ignore[misc]
+        @calls_tool(server)
         async def call_tool(
             name: str,
             arguments: dict[str, Any] | None,
-        ) -> list[types.Content]:
+        ) -> list[types.ContentBlock]:
             assert name == "echo"
             return [types.TextContent(type="text", text=str(arguments))]
 
@@ -547,7 +549,7 @@ async def test_cli_logging_hides_transport_secrets_and_keeps_safe_diagnostics(  
                 await session.call_tool("echo", {"message": "body-secret"})
             task_group.cancel_scope.cancel()
 
-        logging.getLogger("httpx").warning("visible-warning-marker")
+        logging.getLogger("httpx2").warning("visible-warning-marker")
         logging.getLogger("mcp.client.sse").error("visible-error-marker")
         logging.getLogger("sse_starlette.sse").warning("visible-sse-warning-marker")
         logging.getLogger("sse_starlette.sse").error("visible-sse-error-marker")

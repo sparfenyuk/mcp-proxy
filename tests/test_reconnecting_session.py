@@ -8,6 +8,7 @@ verified against real task groups.
 """
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -20,11 +21,11 @@ from pathlib import Path
 
 import anyio
 import anyio.lowlevel
-import httpx
+import httpx2
 import pytest
 from mcp import types
 from mcp.client.session import ClientSession
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError, SessionNotFoundError
 
 import mcp_proxy.reconnecting_session as reconnecting_session_module
 from mcp_proxy.reconnecting_session import (
@@ -55,25 +56,24 @@ SYSTEM_EXIT_CODE = 73
 # assertion, so every test that opens a wrapper runs under a deadline.
 LIFECYCLE_TIMEOUT = 5
 
-INITIALIZE_RESULT = types.InitializeResult(
-    protocolVersion=types.LATEST_PROTOCOL_VERSION,
-    capabilities=types.ServerCapabilities(tools=types.ToolsCapability()),
-    serverInfo=types.Implementation(name="fake-upstream", version="1.0.0"),
-)
+INITIALIZE_WIRE: dict[str, t.Any] = {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {"tools": {}},
+    "serverInfo": {"name": "fake-upstream", "version": "1.0.0"},
+}
+INITIALIZE_RESULT = types.InitializeResult.model_validate(INITIALIZE_WIRE)
 
 
-def session_lost() -> McpError:
+def session_lost() -> MCPError:
     """Return the error the SDK raises once the remote has forgotten the session."""
-    return McpError(
-        types.ErrorData(code=32600, message="Session terminated"),
-    )
+    return SessionNotFoundError(types.INVALID_REQUEST, "Session terminated")
 
 
 @dataclass(frozen=True)
 class Http404:
     """A started request whose actual transport response is HTTP 404."""
 
-    error: McpError
+    error: MCPError
 
 
 @dataclass
@@ -111,10 +111,10 @@ class FakeSession:
         """Record a handshake and return a fixed initialization result."""
         self.upstream.handshakes += 1
         await self.observer.observe(
-            httpx.Response(
+            httpx2.Response(
                 200,
                 headers={"Mcp-Session-Id": self.session_id},
-                request=httpx.Request("POST", "http://upstream.test/mcp"),
+                request=httpx2.Request("POST", "http://upstream.test/mcp"),
             ),
         )
         init_gate = self.upstream.initialize_gates.get(self.generation)
@@ -124,9 +124,13 @@ class FakeSession:
         error = self.upstream.initialize_errors.get(self.generation)
         if error is not None:
             raise error
-        if self.generation < len(self.upstream.initialize_results):
-            return self.upstream.initialize_results[self.generation]
-        return INITIALIZE_RESULT
+        wire = (
+            self.upstream.initialize_results[self.generation]
+            if self.generation < len(self.upstream.initialize_results)
+            else INITIALIZE_WIRE
+        )
+        self.observer.observe_message(types.JSONRPCResponse(jsonrpc="2.0", id=0, result=wire))
+        return types.InitializeResult.model_validate(wire)
 
     def __getattr__(self, name: str) -> Callable[..., Awaitable[object]]:
         """Return a coroutine function serving the next scripted outcome for ``name``."""
@@ -142,9 +146,9 @@ class FakeSession:
                 outcome = outcomes.pop(0)
                 if isinstance(outcome, Http404):
                     await self.observer.observe(
-                        httpx.Response(
+                        httpx2.Response(
                             404,
-                            request=httpx.Request(
+                            request=httpx2.Request(
                                 "POST",
                                 "http://upstream.test/mcp",
                                 headers={"Mcp-Session-Id": self.session_id},
@@ -177,7 +181,7 @@ class FakeUpstream:
         self.exit_errors = exit_errors or {}
         self.initialize_errors: dict[int, BaseException] = {}
         self.initialize_gates: dict[int, Gate] = {}
-        self.initialize_results: list[types.InitializeResult] = []
+        self.initialize_results: list[dict[str, t.Any]] = []
         self.exit_gates: dict[int, Gate] = {}
         self.connects = 0
         self.exits = 0
@@ -233,11 +237,11 @@ def bounded_delete_factory(
 ) -> SessionFactory:
     """Add the existing bounded HTTPX DELETE to one fake connection's cleanup."""
 
-    async def handle_delete(request: httpx.Request) -> httpx.Response:
+    async def handle_delete(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "DELETE"
         started.set()
         await release.wait()
-        return httpx.Response(204, request=request)
+        return httpx2.Response(204, request=request)
 
     @asynccontextmanager
     async def connect(observer: SessionObserver) -> AsyncIterator[ClientSession]:
@@ -246,10 +250,10 @@ def bounded_delete_factory(
                 yield session
             finally:
                 async with _SessionTerminationAsyncClient(
-                    transport=httpx.MockTransport(handle_delete),
+                    transport=httpx2.MockTransport(handle_delete),
                 ) as client:
                     response = await client.delete("http://upstream.test/mcp")
-                    assert response.status_code == httpx.codes.NO_CONTENT
+                    assert response.status_code == httpx2.codes.NO_CONTENT
                     completed.set()
 
     return connect
@@ -274,13 +278,13 @@ async def test_observer_marks_only_an_established_session_post_404() -> None:
         status: int,
         request_session_id: str | None = None,
         response_session_id: str | None = None,
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         request_headers = {"Mcp-Session-Id": request_session_id} if request_session_id else {}
         headers = {"Mcp-Session-Id": response_session_id} if response_session_id else {}
-        return httpx.Response(
+        return httpx2.Response(
             status,
             headers=headers,
-            request=httpx.Request(method, "http://upstream.test/mcp", headers=request_headers),
+            request=httpx2.Request(method, "http://upstream.test/mcp", headers=request_headers),
         )
 
     await observer.observe(response("POST", 200, "user-header", "s1"))
@@ -321,7 +325,7 @@ async def test_http_404_fails_current_operation_then_recovers_on_next() -> None:
     upstream = FakeUpstream(scripts=[{"list_tools": [Http404(error)]}])
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError) as exc_info:
+        with pytest.raises(MCPError) as exc_info:
             await wrapper.list_tools()
         assert exc_info.value is error
         assert upstream.connects == ONE_CONNECT
@@ -339,7 +343,7 @@ async def test_application_invalid_request_32600_does_not_rebuild() -> None:
     upstream = FakeUpstream(scripts=[{"list_tools": [error]}])
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError) as exc_info:
+        with pytest.raises(MCPError) as exc_info:
             await wrapper.list_tools()
         assert exc_info.value is error
         assert upstream.connects == ONE_CONNECT
@@ -354,7 +358,7 @@ async def test_post_effect_schema_404_does_not_replay_tool_call() -> None:
     upstream = FakeUpstream(scripts=[{"call_tool": [Http404(error)]}])
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError) as exc_info:
+        with pytest.raises(MCPError) as exc_info:
             await wrapper.call_tool("effect", {})
         assert exc_info.value is error
         assert upstream.effects == 1
@@ -368,11 +372,11 @@ async def test_post_effect_schema_404_does_not_replay_tool_call() -> None:
 
 async def test_other_mcp_errors_propagate_unchanged() -> None:
     """An ordinary protocol error must not trigger a rebuild."""
-    error = McpError(types.ErrorData(code=-32602, message="Invalid params"))
+    error = MCPError(-32602, "Invalid params")
     upstream = FakeUpstream(scripts=[{"list_tools": [error]}])
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError) as exc_info:
+        with pytest.raises(MCPError) as exc_info:
             await wrapper.list_tools()
 
     assert exc_info.value is error
@@ -403,10 +407,10 @@ async def test_two_consecutive_session_losses_propagate() -> None:
     )
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError) as first:
+        with pytest.raises(MCPError) as first:
             await wrapper.list_tools()
         assert first.value is first_error
-        with pytest.raises(McpError) as second:
+        with pytest.raises(MCPError) as second:
             await wrapper.list_tools()
         assert second.value is second_error
         assert upstream.connects == TWO_CONNECTS
@@ -423,8 +427,8 @@ async def test_initialize_returns_the_cached_handshake() -> None:
         first = await wrapper.initialize()
         second = await wrapper.initialize()
 
-    assert first is INITIALIZE_RESULT
-    assert second is INITIALIZE_RESULT
+    assert first == INITIALIZE_RESULT
+    assert second is first
     assert upstream.handshakes == ONE_CONNECT
 
 
@@ -446,7 +450,7 @@ async def test_lost_generation_drains_before_shared_replacement() -> None:
     )
     upstream.exit_gates[0] = cleanup
     results: list[object] = []
-    losses: list[McpError] = []
+    losses: list[MCPError] = []
     loss_seen = anyio.Event()
     queued = 3
 
@@ -471,7 +475,7 @@ async def test_lost_generation_drains_before_shared_replacement() -> None:
         async def lose() -> None:
             try:
                 await wrapper.get_prompt("prompt", {})
-            except McpError as exc:
+            except MCPError as exc:
                 losses.append(exc)
             finally:
                 loss_seen.set()
@@ -559,7 +563,7 @@ async def test_failed_replacement_fans_out_one_error_then_later_call_retries() -
     callers_started = 0
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError) as exc_info:
+        with pytest.raises(MCPError) as exc_info:
             await wrapper.list_tools()
         assert exc_info.value is loss_error
 
@@ -592,20 +596,20 @@ async def test_failed_replacement_fans_out_one_error_then_later_call_retries() -
     assert upstream.owner_entries == upstream.owner_exits
 
 
-def changed_handshake(field: str) -> types.InitializeResult:
+def changed_handshake(field: str) -> dict[str, t.Any]:
     """Return one public handshake variant for exact-equality rejection tests."""
-    data = INITIALIZE_RESULT.model_dump(mode="python")
+    data = copy.deepcopy(INITIALIZE_WIRE)
     if field == "protocolVersion":
         data[field] = "other-protocol"
     elif field == "capabilities":
-        data[field] = types.ServerCapabilities(tools=types.ToolsCapability(listChanged=True))
+        data[field] = {"tools": {"listChanged": True}}
     elif field == "serverInfo":
-        data[field] = types.Implementation(name="other-server", version="1.0.0")
+        data[field] = {"name": "other-server", "version": "1.0.0"}
     elif field == "instructions":
         data[field] = "changed instructions"
     else:
         data["vendorExtension"] = {"changed": True}
-    return types.InitializeResult.model_validate(data)
+    return data
 
 
 @pytest.mark.parametrize(
@@ -615,10 +619,10 @@ def changed_handshake(field: str) -> types.InitializeResult:
 async def test_replacement_handshake_mismatch_refuses_permanently(field: str) -> None:
     """Every public handshake field is pinned to the first connection."""
     upstream = FakeUpstream(scripts=[{"list_tools": [Http404(session_lost())]}])
-    upstream.initialize_results = [INITIALIZE_RESULT, changed_handshake(field)]
+    upstream.initialize_results = [INITIALIZE_WIRE, changed_handshake(field)]
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError):
+        with pytest.raises(MCPError):
             await wrapper.list_tools()
         with pytest.raises(RuntimeError, match="handshake changed; restart") as mismatch:
             await wrapper.list_tools()
@@ -649,7 +653,7 @@ async def test_failed_stateful_method_latches_state_loss_refusal(method: str) ->
         with pytest.raises(ValueError, match="state operation failed") as exc_info:
             await getattr(wrapper, method)("state")
         assert exc_info.value is state_error
-        with pytest.raises(McpError):
+        with pytest.raises(MCPError):
             await wrapper.list_tools()
         with pytest.raises(RuntimeError, match="session state was lost; restart"):
             await wrapper.list_tools()
@@ -662,7 +666,7 @@ async def test_subscribe_then_unsubscribe_still_latches_state_loss() -> None:
     async with open_wrapper(upstream.connect) as wrapper:
         await wrapper.subscribe_resource("file:///resource")
         await wrapper.unsubscribe_resource("file:///resource")
-        with pytest.raises(McpError):
+        with pytest.raises(MCPError):
             await wrapper.list_tools()
         with pytest.raises(RuntimeError, match="session state was lost; restart"):
             await wrapper.list_tools()
@@ -681,7 +685,7 @@ async def test_progress_forwards_once_when_healthy_and_never_recovers() -> None:
     )
     async with open_wrapper(upstream.connect) as wrapper:
         assert await wrapper.send_progress_notification(PROGRESS_ID, 1.0) is None
-        with pytest.raises(McpError):
+        with pytest.raises(MCPError):
             await wrapper.list_tools()
         with pytest.raises(RuntimeError, match="progress notifications"):
             await wrapper.send_progress_notification(PROGRESS_ID, 2.0)
@@ -702,7 +706,7 @@ async def test_progress_does_not_join_an_in_flight_replacement() -> None:
     recovered: list[object] = []
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError):
+        with pytest.raises(MCPError):
             await wrapper.list_tools()
 
         async def recover() -> None:
@@ -783,7 +787,7 @@ async def test_cancelled_replacement_initialize_closes_candidate_owner() -> None
     wrapper = ReconnectingClientSession(upstream.connect)
     await wrapper.__aenter__()
     try:
-        with pytest.raises(McpError):
+        with pytest.raises(MCPError):
             await wrapper.list_tools()
 
         cancel_waiter = anyio.CancelScope()
@@ -958,9 +962,9 @@ async def test_cancelled_sole_lost_lease_shutdown_resolves_later_waiters() -> No
     async def observe_loss_then_hold(*_args: object, **_kwargs: object) -> str:
         session = upstream.sessions[0]
         await session.observer.observe(
-            httpx.Response(
+            httpx2.Response(
                 404,
-                request=httpx.Request(
+                request=httpx2.Request(
                     "POST",
                     "http://upstream.test/mcp",
                     headers={"Mcp-Session-Id": session.session_id},
@@ -1067,7 +1071,7 @@ async def test_closing_during_publish_retires_unpublished_candidate(
         async with anyio.create_task_group() as external_callers:
             await wrapper.__aenter__()
             try:
-                with pytest.raises(McpError):
+                with pytest.raises(MCPError):
                     await wrapper.list_tools()
                 external_callers.start_soon(later_request)
                 await publish_entered.wait()
@@ -1171,7 +1175,7 @@ async def test_keyword_arguments_are_forwarded_once_on_the_later_call() -> None:
         """Ignore progress updates; only their callback identity matters."""
 
     async with open_wrapper(upstream.connect) as wrapper:
-        with pytest.raises(McpError) as exc_info:
+        with pytest.raises(MCPError) as exc_info:
             await wrapper.call_tool(
                 "tool",
                 {"input1": "value"},
@@ -1231,6 +1235,49 @@ def test_private_attributes_are_not_forwarded() -> None:
         getattr(wrapper, "_not_a_session_method")  # noqa: B009 - the literal is the point
 
 
+@pytest.mark.parametrize(
+    "request_",
+    [
+        types.SubscribeRequest(params=types.SubscribeRequestParams(uri="memo://note")),
+        types.UnsubscribeRequest(params=types.UnsubscribeRequestParams(uri="memo://note")),
+        types.SetLevelRequest(params=types.SetLevelRequestParams(level="info")),
+    ],
+)
+@pytest.mark.parametrize("failed", [False, True])
+async def test_generic_stateful_request_still_refuses_recovery(
+    request_: types.SubscribeRequest | types.UnsubscribeRequest | types.SetLevelRequest,
+    failed: bool,
+) -> None:
+    """The v2 generic metadata path cannot bypass the session-state recovery guard."""
+    upstream = FakeUpstream(
+        scripts=[
+            {
+                "send_request": [ValueError("state failed")] if failed else [],
+                "list_tools": [Http404(session_lost())],
+            }
+        ]
+    )
+    async with open_wrapper(upstream.connect) as wrapper:
+        if failed:
+            with pytest.raises(ValueError, match="state failed"):
+                await wrapper.send_request(request_, types.EmptyResult)
+        else:
+            await wrapper.send_request(request_, types.EmptyResult)
+        with pytest.raises(MCPError):
+            await wrapper.list_tools()
+        with pytest.raises(RuntimeError, match="session state was lost; restart"):
+            await wrapper.list_tools()
+    assert upstream.connects == 1
+
+
+async def test_missing_wire_handshake_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never fall back to a typed result that could have dropped vendor fields."""
+    monkeypatch.setattr(SessionObserver, "observe_message", lambda *_: None)
+    with pytest.raises(RuntimeError, match="Complete upstream handshake was not observed"):
+        async with open_wrapper(FakeUpstream().connect):
+            pytest.fail("a lossy handshake must not be published")
+
+
 def _cli_source_paths() -> tuple[Path, Path]:
     """Return the source file and checkout root used by the live CLI test."""
     source_file = Path(__file__).resolve().parents[1] / "src/mcp_proxy/streamablehttp_client.py"
@@ -1238,7 +1285,10 @@ def _cli_source_paths() -> tuple[Path, Path]:
 
 
 @pytest.mark.asyncio
-async def test_cli_session_loss_recovers_on_later_explicit_request_without_replay() -> None:  # noqa: C901, PLR0915
+@pytest.mark.parametrize("change_vendor", [False, True])
+async def test_cli_session_loss_recovers_on_later_explicit_request_without_replay(  # noqa: C901, PLR0915
+    change_vendor: bool,
+) -> None:
     """A real CLI preserves the failed request, then recovers on the next request."""
     source_file, package_root = _cli_source_paths()
     source_root = source_file.parents[1]
@@ -1315,6 +1365,9 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "recovery-test", "version": "1"},
                     "instructions": "stable handshake",
+                    "vendorExtension": {
+                        "generation": 1 if change_vendor and len(sessions) > 1 else True
+                    },
                 }
                 await respond(
                     writer,
@@ -1445,7 +1498,14 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
         )
         assert "result" in await wait_response(1)
         await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        await send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        await send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {"_meta": {"progressToken": 0}},
+            }
+        )
         assert "result" in await wait_response(2)
         await send(
             {
@@ -1470,7 +1530,7 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
         failed_operation = await wait_response(4)
         assert "result" not in failed_operation
         assert failed_operation.get("error") == {
-            "code": 32600,
+            "code": types.INVALID_REQUEST,
             "message": "Session terminated",
         }
 
@@ -1485,6 +1545,26 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
         recovered = await wait_response(5)
         recovered_result = recovered.get("result")
         assert isinstance(recovered_result, dict)
+        assert failed_lists == ["s1"]
+        if change_vendor:
+            assert recovered_result["isError"] is True
+            assert "handshake changed; restart" in recovered_result["content"][0]["text"]
+            await send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "effect", "arguments": {}},
+                }
+            )
+            refused = await wait_response(6)
+            assert "handshake changed; restart" in refused["result"]["content"][0]["text"]
+            assert sessions == ["s1", "s2"]
+            assert effects == ["s1", "s1"]
+            assert [
+                item["session_id"] for item in requests if item["rpc_method"] == "tools/call"
+            ] == ["s1", "s1"]
+            return
         assert not recovered_result.get("isError", False), (
             f"later explicit call did not recover: {recovered!r}; "
             f"sessions={sessions!r}; requests={requests!r}"

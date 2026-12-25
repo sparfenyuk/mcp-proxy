@@ -6,9 +6,8 @@ import json
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import httpx
+import httpx2
 import pytest
-from mcp import types
 from mcp.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
@@ -86,7 +85,7 @@ def test_idle_timeout_rejects_decimal_exponents_outside_supported_range(
 def test_declared_mcp_sdk_minimum_supports_configurable_limits() -> None:
     """Packaging must not permit an SDK lacking the new manager constructor arguments."""
     pyproject = (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    assert '"mcp>=1.30.0,<2"' in pyproject
+    assert '"mcp>=2.4.1,<3"' in pyproject
 
 
 def test_real_sdk_manager_accepts_explicit_session_limits() -> None:
@@ -117,7 +116,7 @@ async def test_real_sdk_enforces_cap_then_releases_slot_after_delete() -> None:
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": types.LATEST_PROTOCOL_VERSION,
+            "protocolVersion": "2025-11-25",
             "capabilities": {},
             "clientInfo": {"name": "session-limit-test", "version": "1.0"},
         },
@@ -125,7 +124,9 @@ async def test_real_sdk_enforces_cap_then_releases_slot_after_delete() -> None:
     headers = {"Accept": "application/json, text/event-stream"}
     async with (
         manager.run(),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://test"
+        ) as client,
     ):
         first = await client.post("/mcp/", json=init, headers=headers)
         assert first.status_code == 200
@@ -138,7 +139,7 @@ async def test_real_sdk_enforces_cap_then_releases_slot_after_delete() -> None:
             headers={
                 **headers,
                 "Mcp-Session-Id": first_id,
-                "MCP-Protocol-Version": types.LATEST_PROTOCOL_VERSION,
+                "MCP-Protocol-Version": "2025-11-25",
             },
         )
         assert deletion.status_code in (200, 202)
@@ -162,7 +163,7 @@ async def test_real_sdk_idle_expiry_releases_session_capacity() -> None:
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": types.LATEST_PROTOCOL_VERSION,
+            "protocolVersion": "2025-11-25",
             "capabilities": {},
             "clientInfo": {"name": "idle-test", "version": "1.0"},
         },
@@ -170,7 +171,9 @@ async def test_real_sdk_idle_expiry_releases_session_capacity() -> None:
     headers = {"Accept": "application/json, text/event-stream"}
     async with (
         manager.run(),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://test"
+        ) as client,
     ):
         initial = await client.post("/mcp/", json=initialize, headers=headers)
         assert initial.status_code == 200

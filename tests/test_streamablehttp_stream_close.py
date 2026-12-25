@@ -2,6 +2,8 @@
 
 """Observe upstream closure through public memory-stream operations."""
 
+import json
+
 import anyio
 import pytest
 from mcp import types
@@ -33,9 +35,7 @@ async def test_observed_input_preserves_messages_and_ordinary_errors_until_eof()
     """Forward frames unchanged; a parsing error is not itself transport loss."""
     send, read = anyio.create_memory_object_stream[SessionMessage | Exception](1)
     observer = SessionObserver()
-    message = SessionMessage(
-        types.JSONRPCMessage(types.JSONRPCResponse(jsonrpc="2.0", id=1, result={}))
-    )
+    message = SessionMessage(types.JSONRPCResponse(jsonrpc="2.0", id=1, result={}))
     async with send, _ObservedInput(read, observer) as observed:
         for frame in [message, ValueError("bad frame")]:
             await send.send(frame)
@@ -45,3 +45,24 @@ async def test_observed_input_preserves_messages_and_ordinary_errors_until_eof()
         with pytest.raises(anyio.EndOfStream):
             await observed.receive()
         assert observer.lost.is_set()
+
+
+async def test_initialize_capture_stops_without_a_session_id() -> None:
+    """Stateless initialization must not let later results replace its raw snapshot."""
+    send, read = anyio.create_memory_object_stream[SessionMessage | Exception](1)
+    observer = SessionObserver()
+    wire = {
+        "protocolVersion": "2025-11-25",
+        "serverInfo": {"name": "upstream", "version": "1"},
+        "capabilities": {},
+        "vendorExtension": {"generation": 1},
+    }
+    async with send, _ObservedInput(read, observer) as observed:
+        await send.send(SessionMessage(types.JSONRPCResponse(jsonrpc="2.0", id=0, result=wire)))
+        await observed.receive()
+        observer.establish()
+        later = {**wire, "vendorExtension": {"generation": 2}}
+        await send.send(SessionMessage(types.JSONRPCResponse(jsonrpc="2.0", id=1, result=later)))
+        await observed.receive()
+        assert observer.handshake == json.dumps(wire, sort_keys=True)
+        assert not observer.lost.is_set()

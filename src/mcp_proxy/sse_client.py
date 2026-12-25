@@ -3,7 +3,7 @@
 from functools import partial
 from typing import Any
 
-import httpx
+import httpx2
 from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 
@@ -15,7 +15,7 @@ from .stdio import stdio_client_lifespan
 async def run_sse_client(
     url: str,
     headers: dict[str, Any] | None = None,
-    auth: httpx.Auth | None = None,
+    auth: httpx2.Auth | None = None,
     verify_ssl: bool | str | None = None,
 ) -> None:
     """Run the SSE client.
@@ -34,6 +34,7 @@ async def run_sse_client(
             headers=headers,
             auth=auth,
             httpx_client_factory=partial(custom_httpx_client, verify_ssl=verify_ssl),
+            max_sse_event_size=None,
         ) as streams,
         ClientSession(*streams) as session,
     ):
