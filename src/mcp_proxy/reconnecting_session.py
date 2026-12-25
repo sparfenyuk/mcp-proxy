@@ -2,6 +2,7 @@
 
 """Recover a lost upstream session only before a later explicit operation."""
 
+import copy
 import logging
 import typing as t
 from contextlib import AbstractAsyncContextManager
@@ -10,13 +11,14 @@ from http import HTTPStatus
 from types import TracebackType
 
 import anyio
-import httpx
+import httpx2
 from mcp import types
 from mcp.client.session import ClientSession
 
 if t.TYPE_CHECKING:
+    from typing import Self
+
     from anyio.abc import TaskGroup
-    from typing_extensions import Self
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +37,12 @@ class SessionObserver:
     def __init__(self) -> None:
         """Create fresh response-hook state for one upstream generation."""
         self.lost = anyio.Event()
+        self.handshake: dict[str, t.Any] | None = None
+        self._initialized = False
         self._candidate_session_id: str | None = None
         self._established_session_id: str | None = None
 
-    async def observe(self, response: httpx.Response) -> None:
+    async def observe(self, response: httpx2.Response) -> None:
         """Observe status and headers without reading the response or request body."""
         request = response.request
         if request.method.upper() != "POST":
@@ -57,8 +61,20 @@ class SessionObserver:
         ):
             self.lost.set()
 
+    def observe_message(self, message: types.JSONRPCMessage) -> None:
+        """Keep the complete initialize result before SDK result validation drops extras."""
+        if (
+            not self._initialized
+            and self.handshake is None
+            and isinstance(message, types.JSONRPCResponse)
+        ):
+            result = message.result
+            if {"protocolVersion", "serverInfo", "capabilities"} <= result.keys():
+                self.handshake = copy.deepcopy(result)
+
     def establish(self) -> None:
         """Enable loss detection after the complete SDK initialization succeeds."""
+        self._initialized = True
         self._established_session_id = self._candidate_session_id
 
 
@@ -203,12 +219,19 @@ class ReconnectingClientSession:
         kwargs: dict[str, t.Any],
     ) -> t.Any:  # noqa: ANN401
         """Run one captured public invocation without replaying it."""
+        operation = name
+        if name == "send_request" and args:
+            operation = {
+                "resources/subscribe": "subscribe_resource",
+                "resources/unsubscribe": "unsubscribe_resource",
+                "logging/setLevel": "set_logging_level",
+            }.get(getattr(args[0], "method", ""), name)
         if attempt is None:
-            connection, pending = await self._admit(name)
+            connection, pending = await self._admit(operation)
             if pending is not None:
-                connection = await self._wait_for_attempt(pending, name)
+                connection = await self._wait_for_attempt(pending, operation)
         else:
-            connection = await self._wait_for_attempt(attempt, name)
+            connection = await self._wait_for_attempt(attempt, operation)
 
         if connection is None:
             raise RuntimeError(_NOT_CONNECTED)
@@ -409,7 +432,9 @@ class ReconnectingClientSession:
             async with self._connect(connection.observer) as session:
                 initialize_result = await session.initialize()
                 connection.observer.establish()
-                handshake = initialize_result.model_dump(mode="json")
+                handshake = connection.observer.handshake
+                if handshake is None:
+                    raise RuntimeError("Complete upstream handshake was not observed")  # noqa: TRY301
                 if self._baseline_handshake is None:
                     self._baseline_handshake = handshake
                 elif handshake != self._baseline_handshake:

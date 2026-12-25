@@ -17,20 +17,20 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
-import httpx
+import httpx2
 import pytest
 from mcp import types
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import Server
-from mcp.shared.memory import create_connected_server_and_client_session
 
 from mcp_proxy.proxy_server import ElicitationRouter, create_proxy_server
+from tests.in_memory import create_connected_server_and_client_session, lists_tools
 from tests.test_mcp_server import _stop_stdio_proxy, _wait_for_proxy_url
 
 FORM_PARAMS = types.ElicitRequestFormParams(
     message="Approve this?",
-    requestedSchema={"type": "object", "properties": {}},
+    requested_schema={"type": "object", "properties": {}},
 )
 
 
@@ -76,7 +76,7 @@ async def test_form_elicitation_is_forwarded() -> None:
     assert result is answer
     ctx.session.elicit_form.assert_awaited_once_with(
         message="Approve this?",
-        requestedSchema={"type": "object", "properties": {}},
+        requested_schema={"type": "object", "properties": {}},
         related_request_id="11",
     )
 
@@ -91,7 +91,7 @@ async def test_url_elicitation_is_forwarded() -> None:
     params = types.ElicitRequestURLParams(
         message="Sign in",
         url="https://example.com/authorize",
-        elicitationId="abc",
+        elicitation_id="abc",
     )
     with router.track(ctx):
         result = await router(None, params)
@@ -156,23 +156,24 @@ async def test_elicitation_reaches_the_client_through_the_proxy() -> None:
     """End to end: a proxied server asks, and the connected client answers."""
     backend: Server[t.Any] = Server("backend")
 
-    @backend.list_tools()  # type: ignore[no-untyped-call,misc]
+    @lists_tools(backend)  # type: ignore[no-untyped-call,misc]
     async def _list_tools() -> list[types.Tool]:
         return [
             types.Tool(
                 name="needs_approval",
                 description="Asks before acting",
-                inputSchema={"type": "object", "properties": {}},
+                input_schema={"type": "object", "properties": {}},
             ),
         ]
 
-    @backend.call_tool()  # type: ignore[misc]
-    async def _call_tool(_name: str, _arguments: dict[str, t.Any]) -> list[types.ContentBlock]:
-        answer = await backend.request_context.session.elicit_form(
+    async def _call_tool(ctx: t.Any, _params: types.CallToolRequestParams) -> types.CallToolResult:  # noqa: ANN401
+        answer = await ctx.session.elicit_form(
             message="Approve this?",
-            requestedSchema={"type": "object", "properties": {}},
+            requested_schema={"type": "object", "properties": {}},
         )
-        return [types.TextContent(type="text", text=answer.action)]
+        return types.CallToolResult(content=[types.TextContent(type="text", text=answer.action)])
+
+    backend.add_request_handler("tools/call", types.CallToolRequestParams, _call_tool)
 
     asked: list[str] = []
 
@@ -196,7 +197,7 @@ async def test_elicitation_reaches_the_client_through_the_proxy() -> None:
             result = await proxy_session.call_tool("needs_approval", {})
 
     assert asked == ["Approve this?"]
-    assert not result.isError
+    assert not result.is_error
     assert isinstance(result.content[0], types.TextContent)
     assert result.content[0].text == "accept"
 
@@ -295,13 +296,13 @@ async def test_cli_elicitation_roundtrip(tmp_path: Path, *, named: bool, mode: s
         output = asyncio.create_task(process.stdout.read())
         url = base + ("/servers/proof" if named else "") + "/mcp/"
         async with (
-            httpx.AsyncClient(timeout=10) as client,
+            httpx2.AsyncClient(timeout=10) as client,
             streamable_http_client(url, http_client=client) as streams,
             ClientSession(streams[0], streams[1], elicitation_callback=answer) as session,
         ):
             await session.initialize()
             result = await session.call_tool("approve", {"mode": mode})
-        assert not result.isError
+        assert not result.is_error
         assert result.content[0].text == ("fallback" if mode == "buffered" else "accept")
         assert asked == ([] if mode == "buffered" else [mode])
     finally:

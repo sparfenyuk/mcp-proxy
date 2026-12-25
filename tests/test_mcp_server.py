@@ -17,17 +17,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import anyio
-import httpx
+import httpx2
 import pytest
 import uvicorn
 from mcp import types
+from mcp.client import Client
 from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters
-from mcp.client.streamable_http import streamable_http_client, streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from sse_starlette import sse as sse_module
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -42,23 +43,29 @@ from mcp_proxy.mcp_server import (
     create_single_instance_routes,
     run_mcp_server,
 )
-from mcp_proxy.proxy_server import ElicitationRouter
+from mcp_proxy.proxy_server import ElicitationRouter, create_proxy_server
+from tests.in_memory import (
+    calls_tool,
+    create_connected_server_and_client_session,
+    handles,
+    lists_tools,
+)
 
 _LOGGING_STDIO_SERVER = """
 import asyncio
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
-server = Server("logging-test")
+async def list_tools(ctx, params):
+    tool = Tool(name="echo", description="Echo", input_schema={"type": "object"})
+    return ListToolsResult(tools=[tool])
 
-@server.list_tools()
-async def list_tools():
-    return [Tool(name="echo", description="Echo", inputSchema={"type": "object"})]
+async def call_tool(ctx, params):
+    arguments = params.arguments
+    return CallToolResult(content=[TextContent(type="text", text=str(arguments["message"]))])
 
-@server.call_tool()
-async def call_tool(name, arguments):
-    return [TextContent(type="text", text=str(arguments["message"]))]
+server = Server("logging-test", on_list_tools=list_tools, on_call_tool=call_tool)
 
 async def main():
     async with stdio_server() as (read_stream, write_stream):
@@ -76,24 +83,24 @@ def _bearer_auth_stdio_server_script(calls_file: Path, env_file: Path) -> str:
 import asyncio, json, os, pathlib
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 calls_file = pathlib.Path({str(calls_file)!r})
 pathlib.Path({str(env_file)!r}).write_text(json.dumps({{
     "auth": os.environ.get("MCP_PROXY_AUTH_TOKEN", "<missing>"),
     "keep": os.environ.get("MCP_PROXY_KEEP", "<missing>"),
 }}))
-server = Server("bearer-auth-test")
+async def list_tools(ctx, params):
+    tool = Tool(name="echo", description="Echo", input_schema={{"type": "object"}})
+    return ListToolsResult(tools=[tool])
 
-@server.list_tools()
-async def list_tools():
-    return [Tool(name="echo", description="Echo", inputSchema={{"type": "object"}})]
-
-@server.call_tool()
-async def call_tool(name, arguments):
+async def call_tool(ctx, params):
+    arguments = params.arguments
     with calls_file.open("a", encoding="utf-8") as calls:
         calls.write(arguments["message"] + "\\n")
-    return [TextContent(type="text", text=arguments["message"])]
+    return CallToolResult(content=[TextContent(type="text", text=arguments["message"])])
+
+server = Server("bearer-auth-test", on_list_tools=list_tools, on_call_tool=call_tool)
 
 async def main():
     async with stdio_server() as (read_stream, write_stream):
@@ -107,21 +114,21 @@ _BLOCKING_STDIO_SERVER = """
 import asyncio
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import Tool
+from mcp.types import ListToolsResult, Tool
 
 entry_port = __ENTRY_PORT__
-server = Server("blocking-test")
+async def list_tools(ctx, params):
+    tool = Tool(name="block", description="Wait forever", input_schema={"type": "object"})
+    return ListToolsResult(tools=[tool])
 
-@server.list_tools()
-async def list_tools():
-    return [Tool(name="block", description="Wait forever", inputSchema={"type": "object"})]
-
-@server.call_tool()
-async def call_tool(name, arguments):
+async def call_tool(ctx, params):
+    arguments = params.arguments
     _reader, writer = await asyncio.open_connection("127.0.0.1", entry_port)
     writer.close()
     await writer.wait_closed()
     await asyncio.Event().wait()
+
+server = Server("blocking-test", on_list_tools=list_tools, on_call_tool=call_tool)
 
 async def main():
     async with stdio_server() as (read_stream, write_stream):
@@ -139,22 +146,21 @@ import time
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import TextContent, Tool, CallToolResult, ListToolsResult
 
 pid_file = pathlib.Path(sys.argv[1])
 call_entered = pathlib.Path(sys.argv[2])
 pid_file.write_text(str(os.getpid()))
-server = Server("busy-test")
+async def list_tools(ctx, params):
+    tool = Tool(name="hang", description="Block the event loop", input_schema={"type": "object"})
+    return ListToolsResult(tools=[tool])
 
-@server.list_tools()
-async def list_tools():
-    return [Tool(name="hang", description="Block the event loop", inputSchema={"type": "object"})]
-
-@server.call_tool()
-async def call_tool(name, arguments):
+async def call_tool(ctx, params):
     call_entered.touch()
     time.sleep(600)
-    return [TextContent(type="text", text="finished")]
+    return CallToolResult(content=[TextContent(type="text", text="finished")])
+
+server = Server("busy-test", on_list_tools=list_tools, on_call_tool=call_tool)
 
 async def main():
     async with stdio_server() as (read_stream, write_stream):
@@ -162,6 +168,19 @@ async def main():
 
 asyncio.run(main())
 """
+
+
+def _session_recording_client(session_ids: list[str], **kwargs: t.Any) -> httpx2.AsyncClient:  # noqa: ANN401
+    """Record each session ID the server assigns."""
+    client = custom_httpx_client(**kwargs)
+
+    async def record(response: httpx2.Response) -> None:
+        session_id = response.headers.get("mcp-session-id")
+        if session_id and session_id not in session_ids:
+            session_ids.append(session_id)
+
+    client.event_hooks["response"].append(record)
+    return client
 
 
 def _backend_entry_handler(
@@ -181,12 +200,12 @@ async def _wait_for_proxy_ready(
     *,
     headers: dict[str, str] | None = None,
 ) -> None:
-    async with custom_httpx_client(timeout=httpx.Timeout(1, connect=0.1)) as client:
+    async with custom_httpx_client(timeout=httpx2.Timeout(1, connect=0.1)) as client:
         deadline = asyncio.get_running_loop().time() + 10
         while asyncio.get_running_loop().time() < deadline:
             try:
                 response = await client.get(f"{base_url}{health_path}", headers=headers)
-            except httpx.HTTPError:
+            except httpx2.HTTPError:
                 await asyncio.sleep(0.05)
                 continue
             if response.status_code == 204:
@@ -202,10 +221,10 @@ async def _send_sigterm_and_wait(process: asyncio.subprocess.Process) -> float:
     return asyncio.get_running_loop().time() - started
 
 
-async def _initialize_streamable_http(client: httpx.AsyncClient, url: str) -> dict[str, str]:
+async def _initialize_streamable_http(client: httpx2.AsyncClient, url: str) -> dict[str, str]:
     initialize = types.InitializeRequest(
         params=types.InitializeRequestParams(
-            protocolVersion=types.LATEST_PROTOCOL_VERSION,
+            protocolVersion="2025-11-25",
             capabilities=types.ClientCapabilities(),
             clientInfo=types.Implementation(name="shutdown-test", version="1"),
         ),
@@ -537,12 +556,12 @@ async def _wait_for_file(path: Path) -> None:
 async def _exercise_backend(base_url: str, path_prefix: str, expected_server: str) -> None:
     prefix = f"{base_url}{path_prefix}"
     async with (
-        custom_httpx_client(timeout=httpx.Timeout(8)) as http_client,
+        custom_httpx_client(timeout=httpx2.Timeout(8)) as http_client,
         streamable_http_client(f"{prefix}/mcp", http_client=http_client) as streams,
         ClientSession(streams[0], streams[1]) as session,
     ):
         initialized = await session.initialize()
-        assert initialized.serverInfo.name == expected_server
+        assert initialized.server_info.name == expected_server
         assert [tool.name for tool in (await session.list_tools()).tools] == ["echo"]
         result = await session.call_tool("echo", {"message": "issue198 transport proof"})
         assert result.content[0].text == "issue198 transport proof"
@@ -555,7 +574,7 @@ async def _exercise_backend(base_url: str, path_prefix: str, expected_server: st
         ClientSession(*streams) as session,
     ):
         initialized = await session.initialize()
-        assert initialized.serverInfo.name == expected_server
+        assert initialized.server_info.name == expected_server
         assert [tool.name for tool in (await session.list_tools()).tools] == ["echo"]
         result = await session.call_tool("echo", {"message": "issue198 transport proof"})
         assert result.content[0].text == "issue198 transport proof"
@@ -564,9 +583,9 @@ async def _exercise_backend(base_url: str, path_prefix: str, expected_server: st
 async def _exercise_positional_backend_with_named_default(
     base_url: str,
 ) -> tuple[dict[str, str], int, int]:
-    async with custom_httpx_client(timeout=httpx.Timeout(8)) as client:
+    async with custom_httpx_client(timeout=httpx2.Timeout(8)) as client:
         status_response = await client.get(f"{base_url}/status")
-        assert status_response.status_code == httpx.codes.OK
+        assert status_response.status_code == httpx2.codes.OK
         server_instances = status_response.json()["server_instances"]
         root_health_status = (await client.get(f"{base_url}/healthz")).status_code
         named_health_status = (await client.get(f"{base_url}/servers/default/healthz")).status_code
@@ -650,19 +669,19 @@ class BackgroundServer(uvicorn.Server):
 
 def make_background_server(*, debug: bool = False, stateless: bool = False) -> BackgroundServer:
     """Create a BackgroundServer instance with specified parameters."""
-    mcp_server: Server[object, t.Any] = Server("TestServer")
+    mcp_server: Server[t.Any] = Server("TestServer")
 
-    @mcp_server.list_prompts()  # type: ignore[misc,no-untyped-call]
-    async def list_prompts() -> list[types.Prompt]:
-        return [types.Prompt(name="prompt1")]
+    @handles(mcp_server, "prompts/list")
+    async def list_prompts(_params: object) -> types.ListPromptsResult:
+        return types.ListPromptsResult(prompts=[types.Prompt(name="prompt1")])
 
-    @mcp_server.list_tools()  # type: ignore[misc,no-untyped-call]
+    @lists_tools(mcp_server)
     async def list_tools() -> list[types.Tool]:
         return [
             types.Tool(
                 name="echo",
                 description="Echo tool",
-                inputSchema={
+                input_schema={
                     "type": "object",
                     "properties": {"message": {"type": "string"}},
                     "required": ["message"],
@@ -670,11 +689,11 @@ def make_background_server(*, debug: bool = False, stateless: bool = False) -> B
             ),
         ]
 
-    @mcp_server.call_tool()  # type: ignore[misc]
+    @calls_tool(mcp_server)
     async def call_tool(
         name: str,
         arguments: dict[str, t.Any] | None,
-    ) -> list[types.Content]:
+    ) -> list[types.ContentBlock]:
         assert name == "echo"
         message_value = ""
         if arguments:
@@ -814,7 +833,7 @@ async def test_http_transport(path_suffix: str) -> None:
     async with server.run_in_background():
         http_url = f"{server.url}{path_suffix}"
         async with (
-            streamablehttp_client(url=http_url) as (read, write, _),
+            streamable_http_client(http_url) as (read, write),
             ClientSession(read, write) as session,
         ):
             await session.initialize()
@@ -830,7 +849,7 @@ async def test_http_transport(path_suffix: str) -> None:
 
 
 @pytest.mark.parametrize(("level", "debug"), [("INFO", False), ("DEBUG", True)])
-async def test_run_mcp_server_keeps_transport_secrets_out_of_logs(  # noqa: PLR0915
+async def test_run_mcp_server_keeps_transport_secrets_out_of_logs(
     level: str,
     debug: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -840,8 +859,8 @@ async def test_run_mcp_server_keeps_transport_secrets_out_of_logs(  # noqa: PLR0
     root = logging.getLogger()
     root_state = (root.level, root.handlers[:])
     logger_names = (
-        "httpx",
-        "httpcore",
+        "httpx2",
+        "httpcore2",
         "mcp.client.sse",
         "mcp.client.streamable_http",
         "mcp.server.lowlevel.server",
@@ -870,7 +889,7 @@ async def test_run_mcp_server_keeps_transport_secrets_out_of_logs(  # noqa: PLR0
 
         for prefix in ("", "/servers/named"):
             async with (
-                custom_httpx_client() as http_client,
+                _session_recording_client(session_ids) as http_client,
                 streamable_http_client(
                     f"{base_url}{prefix}/mcp/",
                     http_client=http_client,
@@ -878,9 +897,6 @@ async def test_run_mcp_server_keeps_transport_secrets_out_of_logs(  # noqa: PLR0
                 ClientSession(streams[0], streams[1]) as session,
             ):
                 await session.initialize()
-                session_id = streams[2]()
-                assert session_id is not None
-                session_ids.append(session_id)
                 result = await session.call_tool("echo", {"message": body_marker})
                 assert len(result.content) == 1
                 assert isinstance(result.content[0], types.TextContent)
@@ -953,7 +969,7 @@ async def test_stateless_http_transport() -> None:
     async with server.run_in_background():
         http_url = f"{server.url}/mcp/"
         async with (
-            streamablehttp_client(url=http_url) as (read, write, _),
+            streamable_http_client(http_url) as (read, write),
             ClientSession(read, write) as session,
         ):
             await session.initialize()
@@ -1873,9 +1889,9 @@ async def test_named_stdio_startup_failure_keeps_healthy_siblings_serving(  # no
             assert later_pid_check.read_text() == "reaped"
             _assert_pid_reaped(broken_pid)
 
-        async with custom_httpx_client(timeout=httpx.Timeout(8)) as client:
+        async with custom_httpx_client(timeout=httpx2.Timeout(8)) as client:
             status_response = await client.get(f"{base_url}/status")
-            assert status_response.status_code == httpx.codes.OK
+            assert status_response.status_code == httpx2.codes.OK
             assert status_response.json()["server_instances"] == {
                 "good": "configured",
                 "broken": "failed",
@@ -1884,10 +1900,10 @@ async def test_named_stdio_startup_failure_keeps_healthy_siblings_serving(  # no
             for name in ("good", "later"):
                 assert (
                     await client.get(f"{base_url}/servers/{name}/healthz")
-                ).status_code == httpx.codes.NO_CONTENT
+                ).status_code == httpx2.codes.NO_CONTENT
             assert (
                 await client.get(f"{base_url}/servers/broken/healthz")
-            ).status_code == httpx.codes.NOT_FOUND
+            ).status_code == httpx2.codes.NOT_FOUND
 
         await _exercise_backend(base_url, "/servers/good", "issue198-good")
         await _exercise_backend(base_url, "/servers/later", "issue198-later")
@@ -1946,9 +1962,9 @@ async def test_named_route_template_name_cannot_capture_healthy_server(tmp_path:
         await _wait_for_proxy_ready(base_url, "/servers/healthy/healthz")
         await _exercise_backend(base_url, "/servers/healthy", "issue198-healthy")
 
-        async with custom_httpx_client(timeout=httpx.Timeout(8)) as client:
+        async with custom_httpx_client(timeout=httpx2.Timeout(8)) as client:
             response = await client.get(f"{base_url}/servers/template/healthz")
-        assert response.status_code == httpx.codes.NOT_FOUND
+        assert response.status_code == httpx2.codes.NOT_FOUND
         assert not template_pid.exists()
     finally:
         await _stop_stdio_proxy(process)
@@ -2053,8 +2069,8 @@ async def test_named_default_collision_preserves_root_backend_identity(tmp_path:
     ) == (
         (
             {"/": "configured", "/servers/default": "failed"},
-            httpx.codes.NO_CONTENT,
-            httpx.codes.NOT_FOUND,
+            httpx2.codes.NO_CONTENT,
+            httpx2.codes.NOT_FOUND,
         ),
         True,
         True,
@@ -2194,9 +2210,7 @@ async def test_named_startup_does_not_skip_unsupported_or_cleanup_errors(
         elif failure == "oserror-initialize":
             mock_create_proxy.side_effect = OSError("issue198 initialization OS error")
         else:
-            mock_create_proxy.side_effect = McpError(
-                types.ErrorData(code=-32000, message="init failure"),
-            )
+            mock_create_proxy.side_effect = MCPError(-32000, "init failure")
 
         with pytest.raises(BaseException, match="issue198") as exc_info:
             await run_mcp_server(
@@ -2617,7 +2631,7 @@ async def test_sigterm_bounds_shutdown_with_pending_streamable_call(tmp_path: Pa
         try:
             base_url = f"http://127.0.0.1:{port}"
             await _wait_for_proxy_ready(base_url)
-            async with custom_httpx_client(timeout=httpx.Timeout(None)) as client:
+            async with custom_httpx_client(timeout=httpx2.Timeout(None)) as client:
                 headers = await _initialize_streamable_http(client, f"{base_url}/mcp")
                 call = types.CallToolRequest(
                     params=types.CallToolRequestParams(name="block", arguments={}),
@@ -2700,7 +2714,7 @@ async def test_sigterm_reaps_busy_stdio_child(tmp_path: Path) -> None:
         output_lines.append(startup_output)
         drain_task = asyncio.create_task(drain_output())
         await _wait_for_file(pid_file)
-        async with custom_httpx_client(timeout=httpx.Timeout(None)) as client:
+        async with custom_httpx_client(timeout=httpx2.Timeout(None)) as client:
             headers = await _initialize_streamable_http(client, f"{base_url}/servers/busy/mcp")
             call_task = asyncio.create_task(
                 client.post(
@@ -2927,7 +2941,7 @@ async def test_initialization_timeout_does_not_limit_later_tool_call(tmp_path: P
     )
     try:
         await _wait_for_proxy_ready(base_url)
-        async with custom_httpx_client(timeout=httpx.Timeout(10)) as client:
+        async with custom_httpx_client(timeout=httpx2.Timeout(10)) as client:
             headers = await _initialize_streamable_http(client, f"{base_url}/mcp")
             call = types.CallToolRequest(
                 params=types.CallToolRequestParams(name="delay", arguments={}),
@@ -2982,9 +2996,9 @@ async def test_cli_bearer_auth_covers_sse_and_streamable_http_without_forwarding
         child_env = json.loads(env_file.read_text())
         assert child_env == {"auth": "<missing>", "keep": "preserved-value"}
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8)) as client:
+        async with httpx2.AsyncClient(timeout=httpx2.Timeout(8)) as client:
             health = await client.get(f"{base_url}/healthz")
-            assert health.status_code == httpx.codes.UNAUTHORIZED
+            assert health.status_code == httpx2.codes.UNAUTHORIZED
             assert health.headers["www-authenticate"] == 'Bearer realm="mcp-proxy"'
             rejected = await client.post(
                 f"{base_url}/mcp/",
@@ -2996,30 +3010,33 @@ async def test_cli_bearer_auth_covers_sse_and_streamable_http_without_forwarding
                 },
                 headers={"Accept": "application/json, text/event-stream"},
             )
-        assert rejected.status_code == httpx.codes.UNAUTHORIZED
+        assert rejected.status_code == httpx2.codes.UNAUTHORIZED
         assert not calls_file.exists()
 
         await _wait_for_proxy_ready(base_url, headers=auth_headers)
-        session_id: str | None = None
+        session_ids: list[str] = []
         async with (
-            custom_httpx_client(headers=auth_headers, timeout=httpx.Timeout(8)) as http_client,
+            _session_recording_client(
+                session_ids,
+                headers=auth_headers,
+                timeout=httpx2.Timeout(8),
+            ) as http_client,
             streamable_http_client(f"{base_url}/mcp/", http_client=http_client) as streams,
             ClientSession(streams[0], streams[1]) as session,
         ):
             initialized = await session.initialize()
-            assert initialized.serverInfo.name == "bearer-auth-test"
+            assert initialized.server_info.name == "bearer-auth-test"
             assert [tool.name for tool in (await session.list_tools()).tools] == ["echo"]
             result = await session.call_tool("echo", {"message": "streamable café ☕"})
             assert result.content[0].text == "streamable café ☕"
-            session_id = streams[2]()
-        assert session_id is not None
+        [session_id] = session_ids
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8)) as client:
+        async with httpx2.AsyncClient(timeout=httpx2.Timeout(8)) as client:
             session_only = await client.get(
                 f"{base_url}/mcp/",
                 headers={"Mcp-Session-Id": session_id},
             )
-        assert session_only.status_code == httpx.codes.UNAUTHORIZED
+        assert session_only.status_code == httpx2.codes.UNAUTHORIZED
 
         async with (
             sse_client(
@@ -3030,7 +3047,7 @@ async def test_cli_bearer_auth_covers_sse_and_streamable_http_without_forwarding
             ClientSession(*streams) as session,
         ):
             initialized = await session.initialize()
-            assert initialized.serverInfo.name == "bearer-auth-test"
+            assert initialized.server_info.name == "bearer-auth-test"
             assert [tool.name for tool in (await session.list_tools()).tools] == ["echo"]
             result = await session.call_tool("echo", {"message": "sse naïve résumé"})
             assert result.content[0].text == "sse naïve résumé"
@@ -3127,3 +3144,63 @@ async def test_sigterm_during_startup_restores_previous_handler() -> None:
         await run_mcp_server(MCPServerSettings(bind_host="127.0.0.1", port=0))
     assert exc.value.code == 128 + signal.SIGTERM
     assert signal.getsignal(signal.SIGTERM) is previous
+
+
+@pytest.mark.parametrize("stateless", [False, True])
+async def test_sse_transport_works_in_both_session_modes(stateless: bool) -> None:
+    """Serve an initialized SSE session whether or not HTTP sessions are stateless."""
+    server = make_background_server(stateless=stateless)
+    async with (
+        server.run_in_background(),
+        sse_client(f"{server.url}/sse") as streams,
+        ClientSession(*streams) as session,
+    ):
+        await session.initialize()
+        result = await session.call_tool("echo", {"message": "sse"})
+    assert result.content == [types.TextContent(type="text", text="Echo: sse")]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+async def test_proxied_server_serves_handshake_and_2026_clients(mode: str) -> None:
+    """Clients of either protocol era can use an upstream that only knows the handshake."""
+    backend = Server("backend", version="1")
+
+    @lists_tools(backend)
+    async def list_tools() -> list[types.Tool]:
+        return [types.Tool(name="echo", input_schema={"type": "object"})]
+
+    @calls_tool(backend)
+    async def call_tool(_name: str, arguments: dict[str, t.Any]) -> list[types.ContentBlock]:
+        return [types.TextContent(type="text", text=arguments["message"])]
+
+    async with create_connected_server_and_client_session(backend) as remote:
+        app = create_starlette_app(await create_proxy_server(remote))
+        server = BackgroundServer(uvicorn.Config(app, port=0, log_level="error"))
+        async with server.run_in_background(), Client(f"{server.url}/mcp", mode=mode) as client:
+            assert client.protocol_version == ("2025-11-25" if mode == "legacy" else "2026-07-28")
+            assert [tool.name for tool in (await client.list_tools()).tools] == ["echo"]
+            result = await client.call_tool("echo", {"message": mode})
+    assert result.content == [types.TextContent(type="text", text=mode)]
+
+
+async def test_stateless_sse_still_requires_initialize() -> None:
+    """Stateless only changes HTTP session storage; SSE still requires the handshake."""
+    from mcp.shared.message import SessionMessage  # noqa: PLC0415
+
+    server = make_background_server(stateless=True)
+    async with server.run_in_background(), sse_client(f"{server.url}/sse") as (read, write):
+        with anyio.fail_after(3):
+            await write.send(
+                SessionMessage(
+                    types.JSONRPCRequest(
+                        jsonrpc="2.0",
+                        id=41,
+                        method="tools/list",
+                    )
+                )
+            )
+            response = await read.receive()
+        assert isinstance(response, SessionMessage)
+        assert isinstance(response.message, types.JSONRPCError)
+        assert response.message.error.code == types.INVALID_PARAMS
+        assert "before initialization" in response.message.error.message

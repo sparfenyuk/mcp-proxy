@@ -8,7 +8,6 @@ Two ways to run the application:
 
 import argparse
 import asyncio
-import contextlib
 import json
 import logging
 import math
@@ -20,9 +19,7 @@ import typing as t
 from decimal import Decimal, InvalidOperation
 from importlib.metadata import version
 
-import httpx
-from httpx import Auth, BasicAuth, DigestAuth
-from httpx_auth import OAuth2ClientCredentials
+from httpx2 import Auth, BasicAuth, DigestAuth
 from mcp.client.stdio import StdioServerParameters
 
 from .config_loader import (
@@ -31,6 +28,7 @@ from .config_loader import (
     load_proxy_options_from_file,
 )
 from .mcp_server import DEFAULT_EXPOSE_HEADERS, MCPServerSettings, run_mcp_server
+from .oauth import OAuth2ClientCredentials
 from .sse_client import run_sse_client
 from .streamablehttp_client import run_streamablehttp_client
 
@@ -418,8 +416,8 @@ def _setup_logging(*, level: str, debug: bool) -> logging.Logger:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     for logger_name in (
-        "httpx",
-        "httpcore",
+        "httpx2",
+        "httpcore2",
         "mcp.client.sse",
         "mcp.client.streamable_http",
         "mcp.server.lowlevel.server",
@@ -462,49 +460,39 @@ def _handle_sse_client_mode(
     password = args_parsed.password
     digest = args_parsed.digest
 
-    with contextlib.ExitStack() as stack:
-        auth: Auth | None = None
-        if client_id and client_secret and token_url:
-            # httpx-auth requests the token with its own client, so give it the
-            # SSL verification setting of the MCP connection.
-            token_client = (
-                stack.enter_context(httpx.Client(verify=verify_ssl))
-                if verify_ssl is not None
-                else None
-            )
-            auth = OAuth2ClientCredentials(
-                client_id=client_id,
-                client_secret=client_secret,
-                token_url=token_url,
-                client=token_client,
-            )
-        elif client_id is not None or client_secret is not None or token_url is not None:
-            logger.error(
-                "OAuth2 client credentials require all of --client-id, --client-secret, "
-                "and --token-url",
-            )
-            sys.exit(1)
-        elif username and password:
-            auth = DigestAuth(username, password) if digest else BasicAuth(username, password)
-        elif username is not None or password is not None or digest:
-            logger.error("Both --username and --password are required")
-            sys.exit(1)
-        else:
-            auth = None
+    auth: Auth | None = None
+    if client_id and client_secret and token_url:
+        auth = OAuth2ClientCredentials(
+            client_id=client_id,
+            client_secret=client_secret,
+            token_url=token_url,
+            verify_ssl=verify_ssl,
+        )
+    elif client_id is not None or client_secret is not None or token_url is not None:
+        logger.error(
+            "OAuth2 client credentials require all of --client-id, --client-secret, "
+            "and --token-url",
+        )
+        sys.exit(1)
+    elif username and password:
+        auth = DigestAuth(username, password) if digest else BasicAuth(username, password)
+    elif username is not None or password is not None or digest:
+        logger.error("Both --username and --password are required")
+        sys.exit(1)
+    else:
+        auth = None
 
-        run_client = (
-            run_streamablehttp_client
-            if args_parsed.transport == "streamablehttp"
-            else run_sse_client
-        )
-        asyncio.run(
-            run_client(
-                args_parsed.command_or_url,
-                headers=headers,
-                auth=auth,
-                verify_ssl=verify_ssl,
-            ),
-        )
+    run_client = (
+        run_streamablehttp_client if args_parsed.transport == "streamablehttp" else run_sse_client
+    )
+    asyncio.run(
+        run_client(
+            args_parsed.command_or_url,
+            headers=headers,
+            auth=auth,
+            verify_ssl=verify_ssl,
+        ),
+    )
 
 
 def _configure_default_server(
