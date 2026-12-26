@@ -9,13 +9,15 @@ import logging
 import math
 import os
 import typing as t
+import warnings
 
 import anyio
 from mcp import server, types
 from mcp.client.session import ClientSession
 from mcp.server import ServerRequestContext
+from mcp.server.context import CallNext, HandlerResult
 from mcp.shared.dispatcher import ProgressFnT
-from mcp.shared.exceptions import MCPError
+from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
 
 from .reconnecting_session import list_tools_with_progress
 
@@ -116,6 +118,55 @@ class ElicitationRouter:
         )
 
 
+class LogForwarder:
+    """Relay log messages from a proxied server to the client whose request is running.
+
+    A log message does not name the request it belongs to. It is relayed only while all
+    requests in flight come from one client, and dropped otherwise, because it may hold
+    another client's data.
+
+    Use one instance per proxied server: pass it as `ClientSession`'s `logging_callback`,
+    and to `create_proxy_server`, which records the requests in flight on it.
+    """
+
+    def __init__(self, *, response_stream: bool = True) -> None:
+        """Set `response_stream` to False when a request is answered with one JSON body.
+
+        That body cannot carry a log message, so the client's GET stream is used instead.
+        """
+        self._response_stream = response_stream
+        self._requests: list[ServerRequestContext[t.Any]] = []
+
+    async def track(self, ctx: ServerRequestContext[t.Any], call_next: CallNext) -> HandlerResult:
+        """Record a request while it runs, as server middleware."""
+        # The proxy answers these itself, and notifications have no request ID.
+        if ctx.request_id is None or ctx.method in {"initialize", "ping"}:
+            return await call_next(ctx)
+        self._requests.append(ctx)
+        try:
+            return await call_next(ctx)
+        finally:
+            # By identity: contexts compare by value, and clients can reuse request IDs.
+            self._requests = [other for other in self._requests if other is not ctx]
+
+    async def __call__(self, params: types.LoggingMessageNotificationParams) -> None:
+        """Relay one log message, or drop it when its client is unknown."""
+        if not self._requests:
+            return
+        ctx = self._requests[0]
+        # Sessions are created per request; the connection is what identifies a client.
+        connection = ctx.session._connection  # noqa: SLF001
+        if any(other.session._connection is not connection for other in self._requests):  # noqa: SLF001
+            return
+        related = ctx.request_id if self._response_stream else None
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MCPDeprecationWarning)
+            sending = ctx.session.send_log_message(
+                params.level, params.data, params.logger, related
+            )
+        await sending
+
+
 def _with_structured_content_text(result: types.CallToolResult) -> types.CallToolResult:
     if result.structured_content is not None and not any(
         isinstance(content, types.TextContent) and content.text.strip()
@@ -194,10 +245,11 @@ async def _forward_request(
     )
 
 
-async def create_proxy_server(  # noqa: C901
+async def create_proxy_server(  # noqa: C901, PLR0915
     remote_app: ClientSession,
     *,
     elicitation_router: ElicitationRouter | None = None,
+    log_forwarder: LogForwarder | None = None,
 ) -> server.Server[object]:
     """Adapt SDK v2 handlers while retaining handshake-era forwarding semantics.
 
@@ -210,6 +262,8 @@ async def create_proxy_server(  # noqa: C901
         version=response.server_info.version,
         instructions=response.instructions,
     )
+    if log_forwarder is not None:
+        app.middleware.append(log_forwarder.track)
 
     if capabilities.prompts:
 

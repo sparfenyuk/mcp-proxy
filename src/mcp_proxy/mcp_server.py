@@ -33,7 +33,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import Receive, Scope, Send
 
-from .proxy_server import ElicitationRouter, create_proxy_server
+from .proxy_server import ElicitationRouter, LogForwarder, create_proxy_server
 
 logger = logging.getLogger(__name__)
 
@@ -618,12 +618,21 @@ async def _prepare_stdio_server_routes(
     # mid-tool-call cannot reach the client; advertising a capability that cannot be
     # delivered would turn a server's non-interactive fallback into a hang.
     elicitation_router = ElicitationRouter() if not settings.json_response else None
+    log_forwarder = LogForwarder(response_stream=not settings.json_response)
     session = await stack.enter_async_context(
-        ClientSession(*stdio_streams, elicitation_callback=elicitation_router),
+        ClientSession(
+            *stdio_streams,
+            elicitation_callback=elicitation_router,
+            logging_callback=log_forwarder,
+        ),
     )
     stdio_exit.startup_stage = "initialize"
     with anyio.fail_after(settings.initialization_timeout):
-        proxy = await create_proxy_server(session, elicitation_router=elicitation_router)
+        proxy = await create_proxy_server(
+            session,
+            elicitation_router=elicitation_router,
+            log_forwarder=log_forwarder,
+        )
 
     stdio_exit.startup_stage = "routes"
     instance_routes, http_manager = create_single_instance_routes(
