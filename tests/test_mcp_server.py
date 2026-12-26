@@ -1162,7 +1162,11 @@ async def test_run_mcp_server_with_default_server(
 
         # Verify calls
         mock_stdio_client.assert_called_once_with(mock_stdio_params)
-        mock_create_proxy.assert_called_once_with(mock_session, elicitation_router=None)
+        log_forwarder = mock_client_session.call_args.kwargs["logging_callback"]
+        assert log_forwarder is not None
+        mock_create_proxy.assert_called_once_with(
+            mock_session, elicitation_router=None, log_forwarder=log_forwarder
+        )
         mock_create_routes.assert_called_once_with(
             mock_proxy,
             stateless_instance=mock_settings.stateless,
