@@ -288,7 +288,9 @@ The client sends the same call again with the answer and the `requestState` it w
 and the proxy continues the paused call instead of running the tool a second time. Each
 `requestState` works once, only for the same tool and arguments, and only on the proxy
 process that issued it. A paused call that no client returns to is cancelled 60 seconds
-after its question timed out.
+after its question timed out. Until its question is answered or times out, a paused call
+counts as the one in flight, so questions from other calls on that server fail. Lower the
+timeout on a proxy that several people share.
 
 ## Named Servers
 

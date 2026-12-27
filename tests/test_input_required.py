@@ -42,12 +42,21 @@ async def _ask(ctx: t.Any, message: str = "Approve?") -> str:  # noqa: ANN401
 
 @asynccontextmanager
 async def _proxy(
-    tool: Tool, *, answer_timeout: float = 5
+    tool: Tool,
+    *,
+    answer_timeout: float = 5,
+    second_page: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterator[tuple[Post, httpx2.AsyncClient]]:
     """Serve `tool` behind the proxy and yield a raw `tools/call` sender and its HTTP client."""
     backend: Server[t.Any] = Server("backend")
 
-    async def list_tools(_ctx: object, _params: object) -> types.ListToolsResult:
+    async def list_tools(
+        _ctx: object, params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        if second_page and not (params and params.cursor):
+            return types.ListToolsResult(tools=[], next_cursor="2")
+        if second_page:
+            await second_page()
         return types.ListToolsResult(
             tools=[types.Tool(name=name, input_schema={"type": "object"}) for name in ("act", "b")]
         )
@@ -112,7 +121,8 @@ async def _proxy(
                     body = body.strip().rsplit("data: ", 1)[1]
                 return t.cast("dict[str, t.Any]", json.loads(body))
 
-            yield post, http
+            with anyio.fail_after(10):
+                yield post, http
 
 
 def _paused(reply: dict[str, t.Any]) -> tuple[list[str], str]:
@@ -144,9 +154,10 @@ async def test_client_answers_through_the_real_proxy(tmp_path: Path, mode: str) 
 
     try:
         base, _ = await _wait_for_proxy_url(process)
-        async with Client(base + "/mcp", elicitation_callback=answer) as client:
-            assert client.protocol_version == "2026-07-28"
-            result = await client.call_tool("approve", {"mode": mode})
+        with anyio.fail_after(20):
+            async with Client(base + "/mcp", elicitation_callback=answer) as client:
+                assert client.protocol_version == "2026-07-28"
+                result = await client.call_tool("approve", {"mode": mode})
         assert not result.is_error
         assert result.content[0].text == "accept"
         assert asked == [mode]
@@ -237,6 +248,44 @@ async def test_state_is_single_use_and_bound_to_its_call(attempt: str) -> None:
     assert runs == 1
 
 
+async def test_resumed_call_has_no_deadline_and_its_state_is_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After the answer the tool may run on, and a second retry cannot join it."""
+    monkeypatch.setattr(input_required, "_UNCLAIMED_GRACE", 0.05)
+    resumed = anyio.Event()
+
+    async def tool(ctx: t.Any, _arguments: object) -> str:  # noqa: ANN401
+        answer = await _ask(ctx)
+        resumed.set()
+        await anyio.sleep(0.5)
+        return answer
+
+    async with _proxy(tool, answer_timeout=0.2) as (post, _):
+        (key,), state = _paused(await post())
+        retry = {"requestState": state, "inputResponses": {key: ACCEPT}}
+        first = asyncio.create_task(post(**retry))
+        await resumed.wait()
+        assert (await post(**retry))["error"]["message"] == INVALID_STATE
+        assert _text(await first) == 'accept {"ok": true}'
+
+
+async def test_finished_calls_leave_no_task_behind() -> None:
+    """Each call runs in its own task, which ends once the client has the result."""
+
+    async def tool(_ctx: object, _arguments: object) -> str:
+        return "done"
+
+    async with _proxy(tool) as (post, _):
+        await post()
+        await anyio.wait_all_tasks_blocked()
+        before = len(asyncio.all_tasks())
+        for _ in range(5):
+            assert _text(await post()) == "done"
+        await anyio.wait_all_tasks_blocked()
+        assert len(asyncio.all_tasks()) == before
+
+
 @pytest.mark.parametrize("capabilities", [{}, {"elicitation": {"url": {}}}])
 async def test_client_is_not_asked_what_it_cannot_answer(capabilities: dict[str, t.Any]) -> None:
     """The tool gets an error when the client did not declare form elicitation."""
@@ -264,6 +313,32 @@ async def test_late_client_gets_the_outcome_after_the_question_timed_out() -> No
         (key,), state = _paused(await post())
         await finished.wait()
         assert _text(await post(requestState=state, inputResponses={key: ACCEPT})) == "fallback"
+
+
+async def test_retry_is_checked_while_another_listing_is_stuck() -> None:
+    """A server that waits for the answer cannot list its second page, so it is remembered."""
+    listed = anyio.Event()
+    stuck = anyio.Event()
+
+    async def second_page() -> None:
+        if listed.is_set():
+            stuck.set()
+            await anyio.sleep_forever()
+        listed.set()
+
+    async def tool(ctx: t.Any, _arguments: object) -> str:  # noqa: ANN401
+        await stuck.wait()
+        return await _ask(ctx)
+
+    async with _proxy(tool, second_page=second_page) as (post, _):
+        first = asyncio.create_task(post({"path": "/"}))
+        await listed.wait()
+        other = asyncio.create_task(post({"path": "/"}))
+        (key,), state = _paused(await first)
+        reply = await post({"path": "/"}, requestState=state, inputResponses={key: ACCEPT})
+        other.cancel()
+
+    assert _text(reply) == 'accept {"ok": true}'
 
 
 async def test_abandoned_call_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:

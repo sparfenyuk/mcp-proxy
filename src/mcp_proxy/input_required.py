@@ -141,7 +141,7 @@ class PausableCalls:
     ) -> types.ListToolsResult:
         """List tools, from memory when that is only needed to check a retry.
 
-        The SDK looks up the tool's schema to check the headers of every `tools/call`. A
+        The SDK looks up the tool's schema to check the headers of a `tools/call`. A
         proxied server that handles one message at a time cannot answer that before it has
         the reply to its question, which is in the very request being checked.
         """
@@ -150,8 +150,8 @@ class PausableCalls:
         if self._paused and checks_a_call and cursor in self._listed:
             return self._listed[cursor]
         result = await forward(ctx, params)
-        if cursor is None:
-            self._listed.clear()
+        if cursor is None and result.next_cursor not in self._listed:
+            self._listed.clear()  # the remembered pages belong to an older list
         self._listed[cursor] = result
         return result
 
