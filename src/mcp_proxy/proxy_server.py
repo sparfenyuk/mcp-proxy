@@ -205,9 +205,14 @@ async def create_proxy_server(  # noqa: C901
     """
     response = await remote_app.initialize()
     capabilities = response.capabilities
+    server_info = response.server_info
     app: server.Server[object] = server.Server(
-        name=response.server_info.name,
-        version=response.server_info.version,
+        name=server_info.name,
+        version=server_info.version,
+        title=server_info.title,
+        description=server_info.description,
+        website_url=server_info.website_url,
+        icons=server_info.icons,
         instructions=response.instructions,
     )
 
