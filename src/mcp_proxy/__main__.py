@@ -485,14 +485,25 @@ def _handle_sse_client_mode(
     run_client = (
         run_streamablehttp_client if args_parsed.transport == "streamablehttp" else run_sse_client
     )
-    asyncio.run(
-        run_client(
+    original_sigint = signal.getsignal(signal.SIGINT)
+
+    async def run() -> None:
+        # Route asyncio.run's own handler through the loop so SIGINT wakes an idle
+        # selector even when the OS delivers the signal to a worker thread.
+        handler = signal.getsignal(signal.SIGINT)
+        if os.name == "posix" and handler is not original_sigint and callable(handler):
+            asyncio.get_running_loop().add_signal_handler(
+                signal.SIGINT, handler, signal.SIGINT, None
+            )
+
+        await run_client(
             args_parsed.command_or_url,
             headers=headers,
             auth=auth,
             verify_ssl=verify_ssl,
-        ),
-    )
+        )
+
+    asyncio.run(run())
 
 
 def _configure_default_server(
