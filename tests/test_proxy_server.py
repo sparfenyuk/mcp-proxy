@@ -82,6 +82,31 @@ async def test_proxy_preserves_server_version() -> None:
     assert result.server_info.version == "2.4.1"
 
 
+async def test_server_info_is_preserved(session_generator: SessionContextManager) -> None:
+    """Test that initialization reports the server info directly and through the proxy."""
+    server_info = types.Implementation(
+        name="test-server",
+        version="2.4.1",
+        title="Test Server",
+        description="A server for tests.",
+        website_url="https://example.com",
+        icons=[types.Icon(src="https://example.com/icon.png", mime_type="image/png")],
+    )
+    server: Server[object] = Server(
+        server_info.name,
+        version=server_info.version,
+        title=server_info.title,
+        description=server_info.description,
+        website_url=server_info.website_url,
+        icons=server_info.icons,
+    )
+
+    async with session_generator(server) as session:
+        result = await session.initialize()
+
+    assert result.server_info == server_info
+
+
 async def test_server_instructions_are_preserved(
     session_generator: SessionContextManager,
 ) -> None:
