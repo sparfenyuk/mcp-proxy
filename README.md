@@ -37,6 +37,23 @@ data. This lets clients handle errors such as URL elicitation required (`-32042`
 without losing the authorization URL. Ordinary tool execution failures remain
 `isError` tool results. The proxy does not retry failed tool calls.
 
+Requires Python 3.11 or later. This source uses MCP Python SDK v2 (`mcp>=2.4.1,<3`)
+and `httpx2`; it can share an environment with SDK v2 servers, including
+`mcp-server-fetch==2026.12.18`. SDK v1 and v2 cannot be installed together in one
+environment. Keep older SDK v1 servers in separate environments/processes; both
+SDK generations interoperate through the proxy. To roll back to the published
+SDK v1 release, install `mcp-proxy==0.15.4` in a separate environment.
+
+The proxy initializes its upstream connection with the legacy handshake. Its HTTP
+server accepts handshake clients and protocol `2026-07-28` clients, removing only
+connection-specific request metadata before forwarding to handshake peers. User
+`_meta` and progress are preserved. SDK v2 drops unknown fields outside the
+protocol models; use `_meta` for custom data. A tool with a non-object
+`inputSchema` makes the whole `tools/list` request fail rather than returning a
+partial list. This is shape validation, not a guarantee that every JSON Schema
+keyword is valid. SSE still requires `initialize` even with `--stateless`, which
+only changes Streamable HTTP session storage.
+
 ## 1. stdio to SSE/StreamableHTTP
 
 Run a proxy server from stdio that connects to a remote SSE server.
@@ -58,9 +75,16 @@ graph LR
 
 This mode requires providing the URL of the MCP Server's SSE endpoint as the program’s first argument. If the server uses Streamable HTTP transport, make sure to enforce it on the `mcp-proxy` side by passing `--transport=streamablehttp`.
 
-When the proxy is a **Streamable HTTP client**, it bounds the final MCP session-termination `DELETE` request, including reading its response body, to five seconds. After cancellation or timeout, closing a received response gets a shielded, cooperative grace of up to one second; cleanup code that ignores cancellation can take longer. Graceful CLI teardown after SIGINT requires Python 3.11+; on Python 3.10, SIGINT may interrupt the event loop before the final `DELETE` is sent ([asyncio runner documentation](https://docs.python.org/3.11/library/asyncio-runner.html#handling-keyboard-interruption)). This limit applies only to that termination operation; normal `GET` streams and `POST` tool calls retain their usual HTTP timeouts. It is specific to reverse-client mode and does not change the stateful/stateless behavior of proxied HTTP servers.
+When the proxy is a **Streamable HTTP client**, it bounds the final MCP session-termination `DELETE` request, including reading its response body, to five seconds. After cancellation or timeout, closing a received response gets a shielded, cooperative grace of up to one second; cleanup code that ignores cancellation can take longer. This limit applies only to that termination operation; normal `GET` streams and `POST` tool calls retain their usual HTTP timeouts. It is specific to reverse-client mode and does not change the stateful/stateless behavior of proxied HTTP servers.
 
-In reverse Streamable HTTP mode, an HTTP `404` on a `POST` for an established upstream session marks that session lost. The operation that received the `404` is never retried; its failure follows the existing proxy handling, and the server may already have applied it. A later explicit request may use a replacement session only when its complete initialization handshake matches the original. The proxy does not restore subscriptions, logging levels, or other upstream session-local state; after stateful resource or logging operations, or when the handshake changes, it refuses later requests and the MCP client must restart. Progress notifications are sent only to the current healthy session and are not buffered or replayed.
+HTTPS clients use the operating system's trust store by default. `SSL_CERT_FILE`
+or `--verify-ssl <PEM bundle>` can supply a private CA. The same trust setting
+applies to OAuth2 token requests and MCP resource requests. `--verify-ssl true`
+forces verification; the existing `--no-verify-ssl` / `--verify-ssl false` flags
+explicitly disable it for both. OAuth2 client credentials tokens are cached until
+30 seconds before expiry; missing expiry causes a fresh token request next time.
+
+In reverse Streamable HTTP mode, an HTTP `404` on a `POST` for an established upstream session marks that session lost. The operation that received the `404` is never retried; its failure follows the existing proxy handling, and the server may already have applied it. A later explicit request may use a replacement session only when its complete initialization handshake matches the original, including unknown top-level vendor fields captured before SDK model validation. If the complete wire handshake is unavailable, the proxy refuses the connection. The proxy does not restore subscriptions, logging levels, or other upstream session-local state; after stateful resource or logging operations, or when the handshake changes, it refuses later requests and the MCP client must restart. Progress notifications are sent only to the current healthy session and are not buffered or replayed.
 
 Arguments
 
@@ -174,10 +198,42 @@ Arguments
 | `--expose-header`                    | No                         | Headers added to `Access-Control-Expose-Headers`. Can be used multiple times. Defaults to `mcp-session-id`. | --expose-header Custom-Header              |
 | `--initialization-timeout SECONDS`   | No                         | Deadline for each stdio server initialization; default is unlimited. Cleanup may take additional time. | --initialization-timeout 30                 |
 | `--stateless`                        | No                         | Enable stateless mode for streamable http transports. Default is False                        | --no-stateless                              |
+| `--json-response`                    | No                         | Return one buffered JSON body from the streamable HTTP endpoint instead of an SSE stream. Default is True. | --no-json-response                          |
 | `--named-server NAME COMMAND_STRING` | No                         | Defines a named stdio server.                                                                 | --named-server fetch 'uvx mcp-server-fetch' |
 | `--named-server-config FILE_PATH`    | No                         | Path to a JSON file defining named stdio servers.                                             | --named-server-config /path/to/servers.json |
 | `--sse-port` (deprecated)            | No                         | Alias for `--port`; overridden when `--port` is supplied.                                    | —                                           |
 | `--sse-host` (deprecated)            | No                         | Alias for `--host`; overridden when `--host` is supplied.                                    | —                                           |
+
+### Stateful StreamableHTTP session limits
+
+By default, `mcp-proxy` uses the installed MCP SDK's session idle timeout and
+maximum session count without overriding them. Operators may configure both
+limits for stateful HTTP sessions:
+
+```bash
+mcp-proxy --port 8080 --session-idle-timeout 600 --max-sessions 100 uvx mcp-server-fetch
+```
+
+`--session-idle-timeout` accepts positive seconds or `0`/`none` to disable
+idle reaping. `--max-sessions` accepts a positive integer or `none` for no
+limit. Disabling limits can allow abandoned sessions to accumulate. Neither
+setting affects stateless HTTP, and an explicit limit there produces a warning.
+These flags require an MCP SDK version supporting the corresponding manager
+arguments (MCP SDK 1.30.0 or newer).
+
+When using `--named-server-config`, optional **global** settings apply to
+all named server HTTP routes. Add an `mcpProxy` section alongside `mcpServers`:
+
+```json
+{
+  "mcpProxy": {"session_idle_timeout": 600, "max_sessions": 100},
+  "mcpServers": {"example": {"command": "uvx", "args": ["mcp-server-fetch"]}}
+}
+```
+
+For these JSON keys, `null` disables a limit; omitting the key preserves the
+SDK default. Explicit CLI flags override the configuration values. These
+settings govern the proxy's HTTP sessions, not the stdio subprocesses.
 
 ### 2.2 Example usage
 
@@ -207,6 +263,24 @@ mcp-proxy --port=8080 --named-server-config ./servers.json
 # Start the MCP server with CORS enabled and custom exposed headers
 mcp-proxy --port=8080 --allow-origin='*' --expose-header Custom-Header uvx mcp-server-fetch
 ```
+
+### 2.3 Elicitation forwarding
+
+With `--no-json-response`, the proxy forwards an `elicitation/create` from a proxied
+server out to the connected client, so a server can ask for human approval before it
+acts. It is tied to that flag rather than to one of its own: with the default buffered
+JSON body there is no open stream for a request made during a tool call, so advertising
+elicitation to the proxied server would turn its non-interactive fallback into a hang.
+
+An elicitation arrives as a fresh request on the proxied server's own session and
+carries no reference to the tool call that triggered it, so the proxy routes one only
+while exactly one tool call is in flight on that server. With none, or with several, it
+returns an error rather than guessing which caller to ask. The error is deliberate: a
+decline means a human said no, and reporting a transport gap that way would let a tool
+that could not ask look exactly like one that was refused.
+
+`MCP_PROXY_ELICITATION_TIMEOUT` bounds the wait for an answer, in seconds, and defaults
+to 300. A client that never answers fails the tool call instead of pinning it open.
 
 ## Named Servers
 
@@ -446,7 +520,8 @@ usage: mcp-proxy [-h] [--version] [-H KEY VALUE]
                  [--log-level LEVEL] [--debug | --no-debug]
                  [--named-server NAME COMMAND_STRING]
                  [--named-server-config FILE_PATH] [--port PORT] [--host HOST]
-                 [--stateless | --no-stateless] [--sse-port SSE_PORT]
+                 [--stateless | --no-stateless]
+                 [--json-response | --no-json-response] [--sse-port SSE_PORT]
                  [--sse-host SSE_HOST]
                  [--allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]]
                  [--allowed-host HOST]
@@ -500,6 +575,11 @@ SSE server options:
                         A timeout fails proxy startup and does not limit tool calls. Cleanup may take additional time.
   --stateless, --no-stateless
                         Enable stateless mode for streamable http transports. Default is False
+  --json-response, --no-json-response
+                        Return a single buffered JSON body from the streamable HTTP endpoint instead of an SSE stream.
+                        Default is True. Use --no-json-response to keep the response stream open, which is what lets a
+                        proxied server send progress notifications, or ask the connected client for an elicitation,
+                        during a tool call.
   --sse-port SSE_PORT   (deprecated) Same as --port
   --sse-host SSE_HOST   (deprecated) Same as --host
   --allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]
@@ -577,3 +657,19 @@ fg
 
 # Send CTRL+C to stop the first server
 ```
+
+
+### SDK interoperability checks
+
+`uv run --frozen pytest -q tests/test_sdk_matrix.py` installs pinned SDK
+`1.30.0` and `2.4.1` peers into separate disposable environments. The 32 cases
+cover client generation × backend generation × default/named route ×
+stateful/stateless mode × SSE/Streamable HTTP, asserting initialization, tool
+listing and actual call results. Four more cases exercise reverse CLI mode
+against both server generations and transports. These tests run in the ordinary
+CI suite and require `uv`, package-index access and ephemeral loopback ports.
+`tests/test_reverse_client_cli.py` verifies OAuth2 and large results against local
+HTTP/TLS endpoints, without an external identity provider.
+
+The SDK v2 adaptation is based on [PR #374](https://github.com/sparfenyuk/mcp-proxy/pull/374)
+by AlexRobsonAngstrom, adapted to retain subsequent proxy fixes.

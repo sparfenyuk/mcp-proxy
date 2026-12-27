@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import logging
 import sys
@@ -9,9 +11,10 @@ import typing as t
 from http import HTTPStatus
 from unittest.mock import Mock, patch
 
+import certifi
+import httpx2
 import pytest
-from httpx import ASGITransport, AsyncClient, BasicAuth, DigestAuth
-from httpx_auth import OAuth2ClientCredentials
+from httpx2 import ASGITransport, AsyncClient, BasicAuth, DigestAuth
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 
@@ -25,6 +28,7 @@ from mcp_proxy.__main__ import (
 )
 from mcp_proxy.httpx_client import custom_httpx_client
 from mcp_proxy.mcp_server import DEFAULT_EXPOSE_HEADERS
+from mcp_proxy.oauth import OAuth2ClientCredentials
 
 if t.TYPE_CHECKING:
     from argparse import ArgumentParser
@@ -71,6 +75,29 @@ async def test_allow_origin_flags_preserve_all_origins(
             )
             assert response.status_code == HTTPStatus.OK
             assert response.headers["Access-Control-Allow-Origin"] == origin
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_bare_verify_ssl_before_server_url(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    """A bare --verify-ssl must not consume the server URL as a CA file."""
+    url = "https://example.com/MCP"
+    monkeypatch.setattr(cli, "SSE_URL", None)
+    monkeypatch.setattr(sys, "argv", ["mcp-proxy", "--transport", transport, "--verify-ssl", url])
+    with patch.object(cli, f"run_{transport}_client") as run_client:
+        cli.main()
+    run_client.assert_awaited_once()
+    assert run_client.await_args.args == (url,)
+    assert run_client.await_args.kwargs["verify_ssl"] is True
+
+
+def test_verify_ssl_after_separator_belongs_to_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve a child command's arguments even when it uses the same flag."""
+    args = ["--verify-ssl", "https://example.com/MCP"]
+    monkeypatch.setattr(sys, "argv", ["mcp-proxy", "--", "child", *args])
+    with patch.object(cli, "run_mcp_server") as run_server:
+        cli.main()
+    run_server.assert_awaited_once()
+    assert run_server.await_args.kwargs["default_server_params"].args == args
 
 
 def test_verify_ssl_cli_false(parser: ArgumentParser) -> None:
@@ -304,20 +331,20 @@ def test_allowed_host_argument_accumulates_trusted_authorities(parser: ArgumentP
     ]
 
 
-@patch("mcp_proxy.httpx_client.httpx.AsyncClient")
+@patch("mcp_proxy.httpx_client.httpx2.AsyncClient")
 def test_custom_httpx_client_disable_ssl(mock_async_client: Mock) -> None:
-    """custom_httpx_client passes verify=False to httpx when disabled."""
+    """custom_httpx_client passes verify=False to httpx2 when disabled."""
     custom_httpx_client(verify_ssl=False)
     kwargs = mock_async_client.call_args.kwargs
     assert kwargs["verify"] is False
 
 
-@patch("mcp_proxy.httpx_client.httpx.AsyncClient")
+@patch("mcp_proxy.httpx_client.httpx2.AsyncClient")
 def test_custom_httpx_client_cert_path(mock_async_client: Mock) -> None:
-    """custom_httpx_client forwards certificate bundle paths."""
-    custom_httpx_client(verify_ssl="/tmp/cert.pem")  # noqa: S108
+    """custom_httpx_client trusts the certificates in a bundle path."""
+    custom_httpx_client(verify_ssl=certifi.where())
     kwargs = mock_async_client.call_args.kwargs
-    assert kwargs["verify"] == "/tmp/cert.pem"  # noqa: S108
+    assert kwargs["verify"].cert_store_stats()["x509_ca"] > 0
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf", "invalid"])
@@ -518,6 +545,69 @@ def test_client_auth_modes_dispatch_without_connecting(
         assert isinstance(captured["auth"], expected_auth)
 
 
+@pytest.mark.parametrize("verify_ssl", [None, True, False, "ca.pem"])
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+def test_oauth2_token_tls_and_client_lifetime(
+    parser: ArgumentParser,
+    verify_ssl: bool | str | None,
+    transport: str,
+    failure: type[BaseException] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Token requests use the configured TLS policy and clients close on every exit."""
+    args = parser.parse_args(
+        [
+            "--transport",
+            transport,
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "https://tokens.example/oauth",
+            "https://example.com/mcp",
+        ],
+    )
+
+    clients: list[httpx2.AsyncClient] = []
+
+    def token_endpoint(request: httpx2.Request) -> httpx2.Response:
+        assert request.url == "https://tokens.example/oauth"
+        assert request.headers["Authorization"].startswith("Basic ")
+        assert request.content == b"grant_type=client_credentials"
+        return httpx2.Response(200, json={"access_token": "proof-token", "expires_in": 3600})
+
+    def factory(**kwargs: t.Any) -> httpx2.AsyncClient:  # noqa: ANN401
+        assert kwargs["verify_ssl"] == verify_ssl
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(token_endpoint))
+        clients.append(client)
+        return client
+
+    async def connect(_url: str, *, auth: t.Any = None, **_kwargs: t.Any) -> None:  # noqa: ANN401
+        assert isinstance(auth, OAuth2ClientCredentials)
+        async with httpx2.AsyncClient(
+            auth=auth,
+            transport=httpx2.MockTransport(
+                lambda request: httpx2.Response(200, text=request.headers["Authorization"])
+            ),
+        ) as client:
+            assert (await client.get("https://example.com/mcp")).text == "Bearer proof-token"
+        assert len(clients) == 1
+        assert clients[0].is_closed
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(cli, "run_sse_client", connect)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", connect)
+    with (
+        patch("mcp_proxy.oauth.custom_httpx_client", side_effect=factory),
+        pytest.raises(failure) if failure is not None else contextlib.nullcontext(),
+    ):
+        _handle_sse_client_mode(args, logging.getLogger(__name__), verify_ssl=verify_ssl)
+    assert clients[0].is_closed
+
+
 @pytest.mark.parametrize(
     "invalid_name",
     ["", " ", ".", "..", "a/b", "{x:path}", "bad?q=1", "bad#frag", "bad name"],
@@ -651,3 +741,17 @@ def test_distinct_named_server_names_are_all_configured() -> None:
     assert set(params) == {"fetch", "other"}
     assert params["fetch"].args == ["-c", "pass"]
     assert params["other"].args == ["-c", "pass2"]
+
+
+def test_create_mcp_settings_json_response_defaults_true(parser: ArgumentParser) -> None:
+    """_create_mcp_settings keeps the buffered JSON response by default."""
+    args = parser.parse_args(["uvx", "mcp-server-fetch", "--port", "8080"])
+    settings = _create_mcp_settings(args)
+    assert settings.json_response is True
+
+
+def test_create_mcp_settings_no_json_response(parser: ArgumentParser) -> None:
+    """--no-json-response leaves the streamable HTTP response as an SSE stream."""
+    args = parser.parse_args(["uvx", "mcp-server-fetch", "--port", "8080", "--no-json-response"])
+    settings = _create_mcp_settings(args)
+    assert settings.json_response is False

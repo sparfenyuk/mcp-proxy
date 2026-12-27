@@ -1,14 +1,18 @@
 """Create a local SSE server that proxies requests to a stdio MCP server."""
 
+import asyncio
 import contextlib
 import hmac
 import logging
 import math
 import os
+import signal
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from types import FrameType
 from typing import Any, Final, Literal
 from urllib.parse import SplitResult, urlsplit
 
@@ -20,16 +24,16 @@ from mcp.server import Server as MCPServerSDK  # Renamed to avoid conflict
 from mcp.server.sse import SseServerTransport
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.requests import HTTPConnection, Request
+from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import Receive, Scope, Send
 
-from .proxy_server import create_proxy_server
+from .proxy_server import ElicitationRouter, create_proxy_server
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,12 @@ class MCPServerSettings:
     allowed_hosts: list[str] | None = None
     initialization_timeout: float | None = None
     auth_bearer_token: str | None = None
+    # Appended rather than placed next to `stateless` so that existing positional
+    # construction of this dataclass keeps working.
+    json_response: bool = True
+    # "sdk" preserves the SDK's defaults; None explicitly disables a limit.
+    session_idle_timeout: float | None | Literal["sdk"] = "sdk"
+    max_sessions: int | None | Literal["sdk"] = "sdk"
 
 
 def _valid_bearer_token_bytes(token: bytes) -> bool:
@@ -301,7 +311,7 @@ class _TransportSecurityAdapter:
 
         is_post = False
         response = await self.validator.validate_request(
-            HTTPConnection(validation_scope),
+            Request(validation_scope),
             is_post=is_post,
         )
         if response is not None:
@@ -350,14 +360,14 @@ class _BearerAuthMiddleware:
 
 # To store last activity for multiple servers if needed, though status endpoint is global for now.
 _global_status: dict[str, Any] = {
-    "api_last_activity": datetime.now(timezone.utc).isoformat(),
+    "api_last_activity": datetime.now(UTC).isoformat(),
     "active_sse_connections": 0,
     "server_instances": {},  # Could be used to store per-instance status later
 }
 
 
 def _update_global_activity() -> None:
-    _global_status["api_last_activity"] = datetime.now(timezone.utc).isoformat()
+    _global_status["api_last_activity"] = datetime.now(UTC).isoformat()
 
 
 class _ASGIEndpointAdapter:
@@ -383,10 +393,32 @@ async def _handle_healthz(_: Request) -> Response:
     return Response(status_code=204)
 
 
+def _session_manager_options(
+    *,
+    stateless_instance: bool,
+    session_idle_timeout: float | None | Literal["sdk"],
+    max_sessions: int | None | Literal["sdk"],
+) -> dict[str, Any]:
+    """Forward only explicit stateful session-limit overrides to the SDK."""
+    if stateless_instance:
+        if session_idle_timeout != "sdk" or max_sessions != "sdk":
+            logger.warning("Session limits have no effect in stateless mode")
+        return {}
+    options: dict[str, Any] = {}
+    if session_idle_timeout != "sdk":
+        options["session_idle_timeout"] = session_idle_timeout
+    if max_sessions != "sdk":
+        options["max_sessions"] = max_sessions
+    return options
+
+
 def create_single_instance_routes(
     mcp_server_instance: MCPServerSDK[object],
     *,
     stateless_instance: bool,
+    json_response: bool = True,
+    session_idle_timeout: float | None | Literal["sdk"] = "sdk",
+    max_sessions: int | None | Literal["sdk"] = "sdk",
 ) -> tuple[list[BaseRoute], StreamableHTTPSessionManager]:  # Return the manager itself
     """Create Starlette routes and the HTTP session manager for a single MCP server instance."""
     logger.debug(
@@ -395,11 +427,17 @@ def create_single_instance_routes(
     )
 
     sse_transport = SseServerTransport("/messages/")
+    manager_options = _session_manager_options(
+        stateless_instance=stateless_instance,
+        session_idle_timeout=session_idle_timeout,
+        max_sessions=max_sessions,
+    )
     http_session_manager = StreamableHTTPSessionManager(
         app=mcp_server_instance,
         event_store=None,
-        json_response=True,
+        json_response=json_response,
         stateless=stateless_instance,
+        **manager_options,
     )
 
     async def handle_sse_instance(request: Request) -> Response:
@@ -416,7 +454,6 @@ def create_single_instance_routes(
                         read_stream,
                         write_stream,
                         mcp_server_instance.create_initialization_options(),
-                        stateless=stateless_instance,
                     )
                 finally:
                     _global_status["active_sse_connections"] -= 1
@@ -576,15 +613,25 @@ async def _prepare_stdio_server_routes(
     stdio_exit.begin(identity)
     stdio_streams = await stack.enter_async_context(stdio_exit.client(params, identity))
     stdio_exit.startup_stage = "session"
-    session = await stack.enter_async_context(ClientSession(*stdio_streams))
+    # Only wire elicitation when the response stream stays open. In json_response
+    # mode the POST returns one buffered body, so a request the proxied server makes
+    # mid-tool-call cannot reach the client; advertising a capability that cannot be
+    # delivered would turn a server's non-interactive fallback into a hang.
+    elicitation_router = ElicitationRouter() if not settings.json_response else None
+    session = await stack.enter_async_context(
+        ClientSession(*stdio_streams, elicitation_callback=elicitation_router),
+    )
     stdio_exit.startup_stage = "initialize"
     with anyio.fail_after(settings.initialization_timeout):
-        proxy = await create_proxy_server(session)
+        proxy = await create_proxy_server(session, elicitation_router=elicitation_router)
 
     stdio_exit.startup_stage = "routes"
     instance_routes, http_manager = create_single_instance_routes(
         proxy,
         stateless_instance=settings.stateless,
+        json_response=settings.json_response,
+        session_idle_timeout=settings.session_idle_timeout,
+        max_sessions=settings.max_sessions,
     )
     stdio_exit.startup_stage = "manager"
     await stack.enter_async_context(http_manager.run())
@@ -612,7 +659,7 @@ def _named_startup_failure_category(error: BaseException, stage: str) -> str | N
     if stage == "initialize":
         if isinstance(error, TimeoutError):
             return "initialization timeout"
-        if isinstance(error, McpError):
+        if isinstance(error, MCPError):
             return "initialization"
     return None
 
@@ -683,6 +730,32 @@ def _server_status_key(identity: str | None, has_default_name_collision: bool) -
     if has_default_name_collision:
         return "/" if identity is None else f"/servers/{identity}"
     return "default" if identity is None else identity
+
+
+@contextlib.contextmanager
+def _capture_sigterm(on_signal: Callable[[], None]) -> Iterator[None]:
+    """Keep SIGTERM from killing the process before its stdio children close.
+
+    Uvicorn restores the original SIGTERM handler and re-raises the signal
+    from ``serve()``. The default action would kill the process while the
+    transport exit stack is still unwinding, so the stdio children never
+    receive their termination. The installed handler only records the signal
+    (and stops startup), leaving the exit stack to close the children first.
+    """
+    if sys.platform == "win32" or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def handle(_signum: int, _frame: FrameType | None) -> None:
+        on_signal()
+
+    signal.signal(signal.SIGTERM, handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 async def _serve_mcp_server(
@@ -842,17 +915,30 @@ async def run_mcp_server(
     security_settings = _create_transport_security_settings(mcp_settings)
     named_server_params = {} if named_server_params is None else named_server_params
     stdio_exit = _StdioExitWatch()
+    sigterm_received = False
 
-    with anyio.CancelScope() as startup_cancel_scope:
-        stdio_exit.startup_cancel_scope = startup_cancel_scope
-        interrupt = await _serve_mcp_server(
-            mcp_settings,
-            default_server_params,
-            named_server_params,
-            security_settings,
-            stdio_exit,
-        )
-        if interrupt is not None:
-            raise interrupt
+    def on_sigterm() -> None:
+        nonlocal sigterm_received
+        sigterm_received = True
+        # Uvicorn owns the signal once serve() starts; only interrupt startup here.
+        if stdio_exit.http_server is None and stdio_exit.startup_cancel_scope is not None:
+            # Wake the selector as well as scheduling cancellation from the signal handler.
+            asyncio.get_running_loop().call_soon_threadsafe(stdio_exit.startup_cancel_scope.cancel)
+
+    with _capture_sigterm(on_sigterm):
+        with anyio.CancelScope() as startup_cancel_scope:
+            stdio_exit.startup_cancel_scope = startup_cancel_scope
+            interrupt = await _serve_mcp_server(
+                mcp_settings,
+                default_server_params,
+                named_server_params,
+                security_settings,
+                stdio_exit,
+            )
+            if interrupt is not None:
+                raise interrupt
+
+    if sigterm_received:
+        raise SystemExit(128 + int(signal.SIGTERM))
 
     stdio_exit.exit_if_exited()
