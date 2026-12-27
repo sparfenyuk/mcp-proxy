@@ -54,7 +54,17 @@ def _install_mock_transport(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delete_mode", ["headers", "body", "immediate"])
+@pytest.mark.parametrize(
+    "delete_mode",
+    [
+        "headers",
+        "body",
+        "immediate",
+        pytest.param(
+            "worker", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+        ),
+    ],
+)
 @pytest.mark.skipif(
     sys.version_info < (3, 11),
     reason="asyncio.run handles SIGINT gracefully starting with Python 3.11",
@@ -77,6 +87,13 @@ async def test_cli_sigint_delete_shutdown_is_bounded_and_preserves_interrupt(  #
         "print('MCP_PROXY_STREAMABLE_SOURCE=' + reverse.__file__, file=sys.stderr); "
         "runpy.run_module('mcp_proxy', run_name='__main__')"
     )
+    if delete_mode == "worker":
+        # Only the worker can receive SIGINT. Python still runs its handler on the main thread.
+        child_launcher = (
+            "import signal, threading; "
+            "threading.Thread(target=threading.Event().wait, daemon=True).start(); "
+            "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}); "
+        ) + child_launcher
     handlers: set[asyncio.Task[Any]] = set()
 
     async def handle(  # noqa: C901, PLR0912, PLR0915
@@ -227,8 +244,7 @@ async def test_cli_sigint_delete_shutdown_is_bounded_and_preserves_interrupt(  #
         return responses[request_id]
 
     exited_within_deadline = False
-    delete_observed = False
-    sigint_at: float | None = None
+    deadline = 6.5 if delete_mode in {"headers", "body"} else 3
     try:
         await send(
             {
@@ -255,23 +271,23 @@ async def test_cli_sigint_delete_shutdown_is_bounded_and_preserves_interrupt(  #
             }
         )
         await wait_response(3)
-        sigint_at = time.monotonic()
+        if delete_mode == "worker":
+            # Let the stdout flush finish so it cannot wake the idle loop for us.
+            await asyncio.sleep(0.1)
         process.send_signal(signal.SIGINT)
-        try:
-            await asyncio.wait_for(delete_entered.wait(), timeout=5)
-            delete_observed = True
-        except TimeoutError:
-            pass
-        try:
-            await asyncio.wait_for(process.wait(), timeout=6.5)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(deadline):
+                await asyncio.wait_for(delete_entered.wait(), timeout=5)
+                await process.wait()
             exited_within_deadline = True
-            os.fstat(retained_writer)
-        except TimeoutError:
-            os.fstat(retained_writer)
+        delete_observed = delete_entered.is_set()
+        os.fstat(retained_writer)
     finally:
         release_delete.set()
         if process.returncode is None:
-            await asyncio.wait_for(process.wait(), timeout=5)
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
         process.stdin.close()
         os.close(retained_writer)
         await stdout_task
@@ -286,10 +302,7 @@ async def test_cli_sigint_delete_shutdown_is_bounded_and_preserves_interrupt(  #
                 await asyncio.gather(*pending, return_exceptions=True)
 
     assert delete_observed, f"CLI did not issue DELETE after SIGINT: {stderr!r}"
-    assert exited_within_deadline, "CLI remained blocked past the five-second DELETE deadline"
-    assert sigint_at is not None
-    elapsed = time.monotonic() - sigint_at
-    assert elapsed < (3 if delete_mode == "immediate" else 6.5)
+    assert exited_within_deadline, f"CLI did not exit within {deadline}s of SIGINT"
     assert process.returncode != 0
     assert "KeyboardInterrupt" in stderr
     assert f"MCP_PROXY_STREAMABLE_SOURCE={source_file}" in stderr
