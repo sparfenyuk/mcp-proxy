@@ -36,22 +36,28 @@ LARGE_RESULT_SIZE = 2 * 1024 * 1024
 PATHS = {"sse": "/sse", "streamablehttp": "/mcp/"}
 
 
+def _large_result_server() -> Server[Any]:
+    server = Server("upstream", version="1")
+
+    @lists_tools(server)
+    async def list_tools() -> list[types.Tool]:
+        return [types.Tool(name="large", input_schema={"type": "object"})]
+
+    @calls_tool(server)
+    async def call_tool(_name: str, _arguments: dict[str, Any]) -> list[types.ContentBlock]:
+        return [types.TextContent(type="text", text="x" * LARGE_RESULT_SIZE)]
+
+    return server
+
+
 class Upstream:
     """A server with both transports and a token endpoint, recording what it receives."""
 
-    def __init__(self) -> None:
+    def __init__(self, server: Server[Any] | None = None) -> None:
         """Build the application without starting it."""
         self.authorizations: set[str | None] = set()
         self.token_requests: list[str | None] = []
-        server = Server("upstream", version="1")
-
-        @lists_tools(server)
-        async def list_tools() -> list[types.Tool]:
-            return [types.Tool(name="large", input_schema={"type": "object"})]
-
-        @calls_tool(server)
-        async def call_tool(_name: str, _arguments: dict[str, Any]) -> list[types.ContentBlock]:
-            return [types.TextContent(type="text", text="x" * LARGE_RESULT_SIZE)]
+        server = server or _large_result_server()
 
         sse = SseServerTransport("/messages/")
         self.manager = StreamableHTTPSessionManager(app=server)
@@ -98,11 +104,9 @@ async def test_upstream_isolates_sse_shutdown(monkeypatch: pytest.MonkeyPatch) -
     assert AppStatus.should_exit
 
 
-async def call_through_cli(
-    url: str, transport: str, *flags: str, log: Path
-) -> types.CallToolResult:
-    """Call the upstream tool through a `mcp-proxy` child process."""
-    params = StdioServerParameters(
+def cli_parameters(url: str, transport: str, *flags: str) -> StdioServerParameters:
+    """Return how to start `mcp-proxy` as a client of the upstream server."""
+    return StdioServerParameters(
         command=sys.executable,
         args=[
             "-m",
@@ -115,6 +119,13 @@ async def call_through_cli(
         ],
         env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
     )
+
+
+async def call_through_cli(
+    url: str, transport: str, *flags: str, log: Path
+) -> types.CallToolResult:
+    """Call the upstream tool through a `mcp-proxy` child process."""
+    params = cli_parameters(url, transport, *flags)
     with log.open("w") as errlog, anyio.fail_after(20):
         async with (
             stdio_client(params, errlog=errlog) as streams,
