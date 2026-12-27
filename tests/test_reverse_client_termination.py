@@ -20,10 +20,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import anyio
-import httpx
+import httpx2
 import pytest
 from mcp.client.session import ClientSession
-from mcp.client.streamable_http import request_within_origin, streamablehttp_client
+from mcp.client.streamable_http import request_within_origin, streamable_http_client
 
 reverse_client = importlib.import_module("mcp_proxy.streamablehttp_client")
 _SOURCE_FILE = Path(reverse_client.__file__).resolve()
@@ -36,11 +36,11 @@ if TYPE_CHECKING:
 
 def _install_mock_transport(
     monkeypatch: pytest.MonkeyPatch,
-    transport: httpx.AsyncBaseTransport,
-) -> list[httpx.AsyncClient]:
-    clients: list[httpx.AsyncClient] = []
+    transport: httpx2.AsyncBaseTransport,
+) -> list[httpx2.AsyncClient]:
+    clients: list[httpx2.AsyncClient] = []
 
-    def factory(**kwargs: Any) -> httpx.AsyncClient:  # noqa: ANN401
+    def factory(**kwargs: Any) -> httpx2.AsyncClient:  # noqa: ANN401
         client_class = kwargs.pop("client_class")
         verify_ssl = kwargs.pop("verify_ssl")
         if verify_ssl is not None:
@@ -260,7 +260,7 @@ async def test_cli_sigint_delete_shutdown_is_bounded_and_preserves_interrupt(  #
         try:
             await asyncio.wait_for(delete_entered.wait(), timeout=5)
             delete_observed = True
-        except (TimeoutError, asyncio.TimeoutError):
+        except TimeoutError:
             pass
         try:
             await asyncio.wait_for(process.wait(), timeout=6.5)
@@ -303,12 +303,12 @@ def test_normal_requests_are_not_limited_by_termination_deadline(
     """A short DELETE deadline must not terminate normal upstream traffic."""
     monkeypatch.setattr(reverse_client, "SESSION_TERMINATION_TIMEOUT_SECONDS", 0.02)
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.method == method
         await anyio.sleep(0.05)
-        return httpx.Response(200, json={"ok": True})
+        return httpx2.Response(200, json={"ok": True})
 
-    _install_mock_transport(monkeypatch, httpx.MockTransport(handler))
+    _install_mock_transport(monkeypatch, httpx2.MockTransport(handler))
 
     async def scenario() -> None:
         async with reverse_client._termination_bounded_httpx_client() as client:
@@ -327,15 +327,15 @@ def test_direct_send_delete_cancels_stalled_transport(
     methods: list[str] = []
     cancelled = anyio.Event()
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         methods.append(request.method)
         try:
             await anyio.sleep_forever()
         finally:
             cancelled.set()
-        return httpx.Response(204)
+        return httpx2.Response(204)
 
-    clients = _install_mock_transport(monkeypatch, httpx.MockTransport(handler))
+    clients = _install_mock_transport(monkeypatch, httpx2.MockTransport(handler))
 
     async def scenario() -> None:
         with anyio.fail_after(3):
@@ -355,11 +355,11 @@ async def test_sdk_redirect_chain_shares_delete_body_deadline(
 ) -> None:
     """The SDK's same-origin DELETE redirect chain has one body-inclusive budget."""
     monkeypatch.setattr(reverse_client, "SESSION_TERMINATION_TIMEOUT_SECONDS", 0.1)
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
     completed_second_body = anyio.Event()
     closed_bodies: list[int] = []
 
-    class DelayedBody(httpx.AsyncByteStream):
+    class DelayedBody(httpx2.AsyncByteStream):
         def __init__(self, number: int, delay: float) -> None:
             self.number = number
             self.delay = delay
@@ -373,20 +373,20 @@ async def test_sdk_redirect_chain_shares_delete_body_deadline(
         async def aclose(self) -> None:
             closed_bodies.append(self.number)
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         assert request.method == "DELETE"
         delete_count = len(requests)
         if delete_count == 1:
-            return httpx.Response(
+            return httpx2.Response(
                 307,
                 headers={"Location": "/mcp/redirected"},
                 stream=DelayedBody(1, 0.06),
                 request=request,
             )
-        return httpx.Response(200, stream=DelayedBody(2, 0.06), request=request)
+        return httpx2.Response(200, stream=DelayedBody(2, 0.06), request=request)
 
-    clients = _install_mock_transport(monkeypatch, httpx.MockTransport(handler))
+    clients = _install_mock_transport(monkeypatch, httpx2.MockTransport(handler))
     started = time.monotonic()
     with anyio.fail_after(3):
         async with reverse_client._termination_bounded_httpx_client() as configured_client:
@@ -415,7 +415,7 @@ async def test_external_cancellation_finishes_delete_response_cleanup(
     body_closed = anyio.Event()
     cancellation_seen = anyio.Event()
 
-    class StalledBody(httpx.AsyncByteStream):
+    class StalledBody(httpx2.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             body_started.set()
             await anyio.sleep_forever()
@@ -425,10 +425,10 @@ async def test_external_cancellation_finishes_delete_response_cleanup(
             await anyio.sleep(0.01)
             body_closed.set()
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=StalledBody(), request=request)
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=StalledBody(), request=request)
 
-    _install_mock_transport(monkeypatch, httpx.MockTransport(handler))
+    _install_mock_transport(monkeypatch, httpx2.MockTransport(handler))
 
     async with reverse_client._termination_bounded_httpx_client() as client:
 
@@ -469,7 +469,7 @@ async def test_delete_cleanup_has_finite_grace_and_preserves_timeout(
     request_error: BaseException | None = None
     request_elapsed = 0.0
 
-    class CleanupBody(httpx.AsyncByteStream):
+    class CleanupBody(httpx2.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             body_started.set()
             await anyio.sleep_forever()
@@ -481,10 +481,10 @@ async def test_delete_cleanup_has_finite_grace_and_preserves_timeout(
                 raise RuntimeError("synthetic cleanup secret")
             await release_close.wait()
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=CleanupBody(), request=request)
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=CleanupBody(), request=request)
 
-    _install_mock_transport(monkeypatch, httpx.MockTransport(handler))
+    _install_mock_transport(monkeypatch, httpx2.MockTransport(handler))
     async with reverse_client._termination_bounded_httpx_client() as client:
 
         async def send_delete() -> None:
@@ -531,19 +531,19 @@ def test_mcp_sdk_session_teardown_uses_bounded_direct_send(
     methods: list[str] = []
     cancelled = anyio.Event()
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         if request.method == "GET":
-            return httpx.Response(405, request=request)
+            return httpx2.Response(405, request=request)
         if request.method == "DELETE":
             methods.append(request.method)
             try:
                 await anyio.sleep_forever()
             finally:
                 cancelled.set()
-            return httpx.Response(204, request=request)
+            return httpx2.Response(204, request=request)
         message = json.loads(request.content)
         if message["method"] == "initialize":
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "jsonrpc": "2.0",
@@ -560,20 +560,19 @@ def test_mcp_sdk_session_teardown_uses_bounded_direct_send(
                 },
                 request=request,
             )
-        return httpx.Response(202, request=request)
+        return httpx2.Response(202, request=request)
 
-    clients = _install_mock_transport(monkeypatch, httpx.MockTransport(handler))
+    clients = _install_mock_transport(monkeypatch, httpx2.MockTransport(handler))
 
     async def scenario() -> None:
-        # The real deprecated factory delegates to the modern transport in SDK 1.30.
         # The transport's test session id simulates a successfully initialized
         # stateful remote server without making a real external connection.
         with anyio.fail_after(3):
             # Initialize a real SDK session so teardown follows its public path.
-            async with streamablehttp_client(
-                "http://unused/mcp",
-                httpx_client_factory=reverse_client._termination_bounded_httpx_client,
-            ) as streams:
+            async with (
+                reverse_client._termination_bounded_httpx_client() as http_client,
+                streamable_http_client("http://unused/mcp", http_client=http_client) as streams,
+            ):
                 async with ClientSession(streams[0], streams[1]) as session:
                     await session.initialize()
         assert methods == ["DELETE"]
@@ -597,16 +596,16 @@ def test_sdk_initialization_error_survives_delete_timeout(
     methods: list[str] = []
     delete_cancelled = anyio.Event()
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
         if request.method == "GET":
-            return httpx.Response(405, request=request)
+            return httpx2.Response(405, request=request)
         if request.method == "DELETE":
             methods.append(request.method)
             try:
                 await anyio.sleep_forever()
             finally:
                 delete_cancelled.set()
-            return httpx.Response(204, request=request)
+            return httpx2.Response(204, request=request)
 
         message = json.loads(request.content)
         if message["method"] == "initialize":
@@ -626,7 +625,7 @@ def test_sdk_initialization_error_survives_delete_timeout(
                         "serverInfo": {"name": "teardown-test", "version": "1"},
                     },
                 }
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json=response,
                 headers={
@@ -635,18 +634,18 @@ def test_sdk_initialization_error_survives_delete_timeout(
                 },
                 request=request,
             )
-        return httpx.Response(202, request=request)
+        return httpx2.Response(202, request=request)
 
-    _install_mock_transport(monkeypatch, httpx.MockTransport(handler))
+    _install_mock_transport(monkeypatch, httpx2.MockTransport(handler))
 
     async def scenario() -> None:
         error: Exception | None = None
         try:
             with anyio.fail_after(3):
-                async with streamablehttp_client(
-                    "http://unused/mcp",
-                    httpx_client_factory=reverse_client._termination_bounded_httpx_client,
-                ) as streams:
+                async with (
+                    reverse_client._termination_bounded_httpx_client() as http_client,
+                    streamable_http_client("http://unused/mcp", http_client=http_client) as streams,
+                ):
                     async with ClientSession(streams[0], streams[1]) as session:
                         await session.initialize()
         except Exception as exc:  # noqa: BLE001
@@ -670,7 +669,7 @@ def test_reverse_client_factory_preserves_tls_configuration(
     """Do not lose the existing HTTP client options when installing the guard."""
     supplied: dict[str, Any] = {}
 
-    def factory(**kwargs: Any) -> httpx.AsyncClient:  # noqa: ANN401
+    def factory(**kwargs: Any) -> httpx2.AsyncClient:  # noqa: ANN401
         supplied.update(kwargs)
         return kwargs["client_class"]()
 

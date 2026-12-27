@@ -15,9 +15,9 @@ from zipfile import ZipFile
 
 import pytest
 
-MCP_SERVER = """from mcp.server.fastmcp import FastMCP
+MCP_SERVER = """from mcp.server.mcpserver import MCPServer
 
-server = FastMCP("container-smoke")
+server = MCPServer("container-smoke")
 
 @server.tool()
 def echo(message: str) -> str:
@@ -29,7 +29,7 @@ server.run()
 MCP_CHECK = """import asyncio
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.client import Client
 from mcp_proxy.proxy_server import create_proxy_server
 
 async def main():
@@ -41,11 +41,11 @@ async def main():
     async with stdio_client(params) as streams:
         async with ClientSession(*streams) as backend:
             proxy = await create_proxy_server(backend)
-            async with create_connected_server_and_client_session(proxy) as client:
+            async with Client(proxy, mode="legacy") as client:
                 tools = await client.list_tools()
                 assert [tool.name for tool in tools.tools] == ["echo"]
                 result = await client.call_tool("echo", {"message": "container-roundtrip"})
-                assert not result.isError
+                assert not result.is_error
                 assert result.content[0].text == "container-roundtrip"
     print("container-roundtrip-ok")
 

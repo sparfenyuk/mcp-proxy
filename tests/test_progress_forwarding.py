@@ -7,12 +7,17 @@ and progress forwarding mechanism, working around MCP SDK limitations.
 import typing as t
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 from mcp import types
 from mcp.server import Server
-from mcp.shared.memory import create_connected_server_and_client_session
 
 from mcp_proxy.proxy_server import create_proxy_server
+from tests.in_memory import (
+    calls_tool,
+    create_connected_server_and_client_session,
+    lists_tools,
+)
 
 
 @pytest.fixture
@@ -20,13 +25,13 @@ def mock_server() -> Server[t.Any]:
     """Create a mock server with tool capability."""
     server: Server[t.Any] = Server("test-server")
 
-    @server.list_tools()  # type: ignore[no-untyped-call,misc]
+    @lists_tools(server)
     async def _list_tools() -> list[types.Tool]:
         return [
             types.Tool(
                 name="test_tool",
                 description="A test tool",
-                inputSchema={"type": "object", "properties": {}},
+                input_schema={"type": "object", "properties": {}},
             ),
         ]
 
@@ -58,13 +63,12 @@ async def test_progress_callback_passed_to_remote_app(
     """
 
     # Set up the tool handler
-    @mock_server.call_tool()  # type: ignore[misc]
+    @calls_tool(mock_server)
     async def _call_tool(
         name: str,
         arguments: dict[str, t.Any] | None,
-        _context: object | None = None,
-    ) -> t.Iterable[types.Content]:
-        return await progress_tracking_tool_callback(name, arguments, _context)
+    ) -> t.Iterable[types.ContentBlock]:
+        return await progress_tracking_tool_callback(name, arguments)
 
     # Create proxy through the server
     async with create_connected_server_and_client_session(mock_server) as remote_session:
@@ -83,7 +87,7 @@ async def test_progress_callback_passed_to_remote_app(
                 await proxy_session.call_tool(
                     "test_tool",
                     {},
-                    meta={"progressToken": progress_token},
+                    meta={"progress_token": progress_token},
                 )
 
                 # Verify call_tool was called with progress_callback
@@ -95,7 +99,7 @@ async def test_progress_callback_passed_to_remote_app(
                 assert call_args.kwargs["progress_callback"] is not None
 
                 # Verify meta was passed correctly
-                assert call_args.kwargs["meta"] == {"progressToken": progress_token}
+                assert call_args.kwargs["meta"] == {"progress_token": progress_token}
 
 
 async def test_progress_callback_not_created_without_token(
@@ -111,13 +115,12 @@ async def test_progress_callback_not_created_without_token(
     """
 
     # Set up the tool handler
-    @mock_server.call_tool()  # type: ignore[misc]
+    @calls_tool(mock_server)
     async def _call_tool(
         name: str,
         arguments: dict[str, t.Any] | None,
-        _context: object | None = None,
-    ) -> t.Iterable[types.Content]:
-        return await progress_tracking_tool_callback(name, arguments, _context)
+    ) -> t.Iterable[types.ContentBlock]:
+        return await progress_tracking_tool_callback(name, arguments)
 
     # Create proxy through the server
     async with create_connected_server_and_client_session(mock_server) as remote_session:
@@ -215,8 +218,7 @@ async def test_progress_forwarder_integration_simulation(
     Strategy: Use a spy on remote_app.call_tool to capture the progress_callback
     parameter and verify it's created correctly when progressToken is present.
 
-    Note: We cannot mock request_ctx.get() because ContextVar.get is read-only.
-    Instead, we verify the progress_callback is passed to the remote app,
+    We verify the progress_callback is passed to the remote app,
     which is the key behavior we need to test.
     """
     # Create a tool that will be called
@@ -225,13 +227,12 @@ async def test_progress_forwarder_integration_simulation(
         types.TextContent(type="text", text="Tool executed"),
     ]
 
-    @mock_server.call_tool()  # type: ignore[misc]
+    @calls_tool(mock_server)
     async def _call_tool(
         name: str,
         arguments: dict[str, t.Any] | None,
-        _context: object | None = None,
-    ) -> t.Iterable[types.Content]:
-        return await tool_callback(name, arguments, _context)
+    ) -> t.Iterable[types.ContentBlock]:
+        return await tool_callback(name, arguments)
 
     # Create proxy through the server
     async with create_connected_server_and_client_session(mock_server) as remote_session:
@@ -252,11 +253,11 @@ async def test_progress_forwarder_integration_simulation(
                 result = await proxy_session.call_tool(
                     "test_tool",
                     {},
-                    meta={"progressToken": progress_token},
+                    meta={"progress_token": progress_token},
                 )
 
                 # Verify the tool executed successfully
-                assert not result.isError
+                assert not result.is_error
 
                 # Verify call_tool was called with progress_callback
                 call_tool_spy.assert_called_once()
@@ -288,9 +289,9 @@ async def test_meta_parameter_extraction() -> None:
     # Simulate different meta scenarios
     test_cases = [
         # (input_meta, expected_dict, expected_token)
-        ({"progressToken": 42}, {"progressToken": 42}, 42),
-        ({"progressToken": 0}, {"progressToken": 0}, 0),
-        ({"progressToken": "string-token"}, {"progressToken": "string-token"}, "string-token"),
+        ({"progress_token": 42}, {"progress_token": 42}, 42),
+        ({"progress_token": 0}, {"progress_token": 0}, 0),
+        ({"progress_token": "string-token"}, {"progress_token": "string-token"}, "string-token"),
         ({}, None, None),  # Empty dict becomes None in the actual logic
         (None, None, None),
     ]
@@ -299,7 +300,7 @@ async def test_meta_parameter_extraction() -> None:
         # Simulate the logic from proxy_server.py lines 96-100
         # Note: Empty dict is falsy in Python, so it becomes None
         meta_dict = dict(input_meta) if input_meta else None
-        progress_token = meta_dict.get("progressToken") if meta_dict else None
+        progress_token = meta_dict.get("progress_token") if meta_dict else None
 
         assert meta_dict == expected_dict
         assert progress_token == expected_token
@@ -333,3 +334,28 @@ async def test_progress_callback_creation_logic() -> None:
             assert progress_callback is not None
         else:
             assert progress_callback is None
+
+
+async def test_progress_reaches_the_client_through_the_proxy(mock_server: Server[t.Any]) -> None:
+    """Forward real progress notifications under the client's own token."""
+
+    async def call_tool(ctx: t.Any, _params: object) -> types.CallToolResult:  # noqa: ANN401
+        await ctx.session.report_progress(0.5, 1.0, "halfway")
+        return types.CallToolResult(content=[])
+
+    mock_server.add_request_handler("tools/call", types.CallToolRequestParams, call_tool)
+    received: list[tuple[float, float | None, str | None]] = []
+    arrived = anyio.Event()
+
+    async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+        received.append((progress, total, message))
+        arrived.set()
+
+    async with create_connected_server_and_client_session(mock_server) as remote_session:
+        proxy_server = await create_proxy_server(remote_session)
+        async with create_connected_server_and_client_session(proxy_server) as session:
+            await session.call_tool("test_tool", {}, progress_callback=on_progress)
+            with anyio.fail_after(5):
+                await arrived.wait()
+
+    assert received == [(0.5, 1.0, "halfway")]
