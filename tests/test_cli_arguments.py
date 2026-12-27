@@ -77,6 +77,29 @@ async def test_allow_origin_flags_preserve_all_origins(
             assert response.headers["Access-Control-Allow-Origin"] == origin
 
 
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_bare_verify_ssl_before_server_url(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+    """A bare --verify-ssl must not consume the server URL as a CA file."""
+    url = "https://example.com/MCP"
+    monkeypatch.setattr(cli, "SSE_URL", None)
+    monkeypatch.setattr(sys, "argv", ["mcp-proxy", "--transport", transport, "--verify-ssl", url])
+    with patch.object(cli, f"run_{transport}_client") as run_client:
+        cli.main()
+    run_client.assert_awaited_once()
+    assert run_client.await_args.args == (url,)
+    assert run_client.await_args.kwargs["verify_ssl"] is True
+
+
+def test_verify_ssl_after_separator_belongs_to_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve a child command's arguments even when it uses the same flag."""
+    args = ["--verify-ssl", "https://example.com/MCP"]
+    monkeypatch.setattr(sys, "argv", ["mcp-proxy", "--", "child", *args])
+    with patch.object(cli, "run_mcp_server") as run_server:
+        cli.main()
+    run_server.assert_awaited_once()
+    assert run_server.await_args.kwargs["default_server_params"].args == args
+
+
 def test_verify_ssl_cli_false(parser: ArgumentParser) -> None:
     """Calling --verify-ssl false disables verification."""
     args = parser.parse_args(["--verify-ssl", "false", "https://example.com"])

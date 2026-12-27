@@ -655,10 +655,23 @@ def _create_mcp_settings(args_parsed: argparse.Namespace) -> MCPServerSettings:
     )
 
 
+def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
+    """Parse proxy options without mistaking a server URL for a CA path."""
+    # argparse would take the URL as the optional CA path. Make the bare
+    # flag explicit, leaving the child command after "--" untouched.
+    argv = sys.argv[1:]
+    for index, arg in enumerate(argv[:-1]):
+        if arg == "--":
+            break
+        if arg == "--verify-ssl" and argv[index + 1].startswith(("http://", "https://")):
+            argv[index] = "--verify-ssl=true"
+    return parser.parse_args(argv)
+
+
 def main() -> None:
     """Start the client using asyncio."""
     parser = _setup_argument_parser()
-    args_parsed = parser.parse_args()
+    args_parsed = _parse_args(parser)
     logger = _setup_logging(level=args_parsed.log_level, debug=args_parsed.debug)
 
     # Validate required arguments
