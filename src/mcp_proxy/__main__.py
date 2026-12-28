@@ -39,6 +39,11 @@ SSE_URL: t.Final[str | None] = os.getenv(
 )
 
 
+def _is_http_url(value: str | None) -> bool:
+    """Recognize HTTP(S) URL schemes without changing the original URL."""
+    return value is not None and value.lower().startswith(("http://", "https://"))
+
+
 def _normalize_verify_ssl(value: str | bool | None) -> bool | str | None:
     """Normalize the verify_ssl argument into bool, str path, or None."""
     if isinstance(value, bool) or value is None:
@@ -512,10 +517,7 @@ def _configure_default_server(
     logger: logging.Logger,
 ) -> StdioServerParameters | None:
     """Configure the default server if applicable."""
-    if not (
-        args_parsed.command_or_url
-        and not args_parsed.command_or_url.startswith(("http://", "https://"))
-    ):
+    if not (args_parsed.command_or_url and not _is_http_url(args_parsed.command_or_url)):
         return None
 
     default_server_env = base_env.copy()
@@ -674,7 +676,7 @@ def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
     for index, arg in enumerate(argv[:-1]):
         if arg == "--":
             break
-        if arg == "--verify-ssl" and argv[index + 1].startswith(("http://", "https://")):
+        if arg == "--verify-ssl" and _is_http_url(argv[index + 1]):
             argv[index] = "--verify-ssl=true"
     return parser.parse_args(argv)
 
@@ -699,9 +701,7 @@ def main() -> None:
         sys.exit(1)
 
     # Handle SSE client mode if URL is provided
-    if args_parsed.command_or_url and args_parsed.command_or_url.startswith(
-        ("http://", "https://"),
-    ):
+    if _is_http_url(args_parsed.command_or_url):
         verify_ssl = _normalize_verify_ssl(getattr(args_parsed, "verify_ssl", None))
         _handle_sse_client_mode(args_parsed, logger, verify_ssl=verify_ssl)
         return

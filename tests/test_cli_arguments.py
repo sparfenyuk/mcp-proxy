@@ -78,16 +78,59 @@ async def test_allow_origin_flags_preserve_all_origins(
 
 
 @pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
-def test_bare_verify_ssl_before_server_url(monkeypatch: pytest.MonkeyPatch, transport: str) -> None:
+@pytest.mark.parametrize("scheme", ["https", "HTTPS", "HtTp"])
+def test_bare_verify_ssl_before_server_url(
+    monkeypatch: pytest.MonkeyPatch, transport: str, scheme: str
+) -> None:
     """A bare --verify-ssl must not consume the server URL as a CA file."""
-    url = "https://example.com/MCP"
+    url = f"{scheme}://example.com/MCP"
     monkeypatch.setattr(cli, "SSE_URL", None)
     monkeypatch.setattr(sys, "argv", ["mcp-proxy", "--transport", transport, "--verify-ssl", url])
-    with patch.object(cli, f"run_{transport}_client") as run_client:
+    with (
+        patch.object(cli, f"run_{transport}_client") as run_client,
+        patch.object(cli, "run_mcp_server") as run_server,
+    ):
         cli.main()
     run_client.assert_awaited_once()
+    assert run_client.await_args is not None
     assert run_client.await_args.args == (url,)
     assert run_client.await_args.kwargs["verify_ssl"] is True
+    run_server.assert_not_called()
+
+
+@pytest.mark.parametrize("scheme", ["HTTP", "hTtPs"])
+def test_mixed_case_url_uses_reverse_client(monkeypatch: pytest.MonkeyPatch, scheme: str) -> None:
+    """The HTTP scheme is case-insensitive; preserve the original URL and path."""
+    url = f"{scheme}://example.com/MCP"
+    monkeypatch.setattr(sys, "argv", ["mcp-proxy", url])
+    with (
+        patch.object(cli, "run_sse_client") as run_client,
+        patch.object(cli, "run_mcp_server") as run_server,
+    ):
+        cli.main()
+    run_client.assert_awaited_once()
+    assert run_client.await_args is not None
+    assert run_client.await_args.args == (url,)
+    run_server.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["HTTP-server", r"C:\HTTP-server.exe"])
+def test_non_url_command_preserves_stdio_mode(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """A command beginning with HTTP text or a drive path is not a URL."""
+    monkeypatch.setattr(sys, "argv", ["mcp-proxy", "--", command, "child-arg"])
+    with (
+        patch.object(cli, "run_sse_client") as run_client,
+        patch.object(cli, "run_mcp_server") as run_server,
+    ):
+        cli.main()
+    run_server.assert_awaited_once()
+    assert run_server.await_args is not None
+    params = run_server.await_args.kwargs["default_server_params"]
+    assert params.command == command
+    assert params.args == ["child-arg"]
+    run_client.assert_not_called()
 
 
 def test_verify_ssl_after_separator_belongs_to_child(monkeypatch: pytest.MonkeyPatch) -> None:
