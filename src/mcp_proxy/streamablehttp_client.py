@@ -16,7 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import SessionMessage
 
 from .httpx_client import custom_httpx_client
-from .proxy_server import create_proxy_server
+from .proxy_server import ChangeRelay, create_proxy_server
 from .reconnecting_session import ReconnectingClientSession, SessionObserver
 from .stdio import stdio_client_lifespan
 
@@ -143,6 +143,7 @@ async def run_streamablehttp_client(
         verify_ssl: Control SSL verification. Use False to disable
             or a path to a certificate bundle.
     """
+    relay = ChangeRelay()
 
     @asynccontextmanager
     async def connect(observer: SessionObserver) -> AsyncIterator[ClientSession]:
@@ -164,6 +165,7 @@ async def run_streamablehttp_client(
                     _ObservedInput(cast("Any", read), observer),
                 ),
                 write,
+                message_handler=relay,
             ) as session,
         ):
             yield session
@@ -172,9 +174,9 @@ async def run_streamablehttp_client(
         stdio_client_lifespan() as (read_stream, write_stream),
         ReconnectingClientSession(connect) as session,
     ):
-        app = await create_proxy_server(cast("ClientSession", session))
+        app = await create_proxy_server(cast("ClientSession", session), change_relay=relay)
         await app.run(
             read_stream,
             write_stream,
-            app.create_initialization_options(),
+            app.create_initialization_options(relay.notification_options),
         )

@@ -13,7 +13,7 @@ import typing as t
 import anyio
 from mcp import server, types
 from mcp.client.session import ClientSession
-from mcp.server import ServerRequestContext
+from mcp.server import NotificationOptions, ServerRequestContext
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
 
@@ -116,6 +116,54 @@ class ElicitationRouter:
         )
 
 
+_CHANGE_NOTIFICATIONS = (
+    types.ResourceUpdatedNotification,
+    types.ResourceListChangedNotification,
+    types.ToolListChangedNotification,
+    types.PromptListChangedNotification,
+)
+
+
+class ChangeRelay:
+    """Tell the client of a proxy when the proxied server reports a change.
+
+    A change does not say which client it is meant for, so this is only for a proxy
+    that has a single one, such as a stdio proxy.
+
+    Use one instance per proxy: pass it as `ClientSession`'s `message_handler` and to
+    `create_proxy_server`, and pass `notification_options` to
+    `create_initialization_options`.
+    """
+
+    def __init__(self) -> None:
+        """Start without a client; changes before its handshake are not relayed."""
+        self.notification_options = NotificationOptions()
+        self._client: t.Any = None
+
+    def attach(self, app: server.Server[object], capabilities: types.ServerCapabilities) -> None:
+        """Announce the changes that the proxied server does, and wait for the client."""
+        prompts, resources, tools = (
+            bool(capability and capability.list_changed)
+            for capability in (capabilities.prompts, capabilities.resources, capabilities.tools)
+        )
+        self.notification_options = NotificationOptions(prompts, resources, tools)
+
+        async def _client_initialized(
+            ctx: ServerRequestContext[t.Any],
+            _params: types.NotificationParams | None,
+        ) -> None:
+            self._client = ctx.session
+
+        app.add_notification_handler(
+            "notifications/initialized", types.NotificationParams, _client_initialized
+        )
+
+    async def __call__(self, message: object) -> None:
+        """Send one message of the proxied server on if it reports a change."""
+        if self._client is not None and isinstance(message, _CHANGE_NOTIFICATIONS):
+            await self._client.send_notification(message)
+
+
 def _with_structured_content_text(result: types.CallToolResult) -> types.CallToolResult:
     if result.structured_content is not None and not any(
         isinstance(content, types.TextContent) and content.text.strip()
@@ -194,10 +242,11 @@ async def _forward_request(
     )
 
 
-async def create_proxy_server(  # noqa: C901
+async def create_proxy_server(  # noqa: C901, PLR0915
     remote_app: ClientSession,
     *,
     elicitation_router: ElicitationRouter | None = None,
+    change_relay: ChangeRelay | None = None,
 ) -> server.Server[object]:
     """Adapt SDK v2 handlers while retaining handshake-era forwarding semantics.
 
@@ -392,4 +441,6 @@ async def create_proxy_server(  # noqa: C901
         types.ProgressNotificationParams,
         _send_progress_notification,
     )
+    if change_relay is not None:
+        change_relay.attach(app, capabilities)
     return app

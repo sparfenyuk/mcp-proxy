@@ -8,7 +8,7 @@ from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 
 from .httpx_client import custom_httpx_client
-from .proxy_server import create_proxy_server
+from .proxy_server import ChangeRelay, create_proxy_server
 from .stdio import stdio_client_lifespan
 
 
@@ -27,6 +27,7 @@ async def run_sse_client(
         verify_ssl: Control SSL verification. Use False to disable
             or a path to a certificate bundle.
     """
+    relay = ChangeRelay()
     async with (
         stdio_client_lifespan() as (read_stream, write_stream),
         sse_client(
@@ -35,12 +36,12 @@ async def run_sse_client(
             auth=auth,
             httpx_client_factory=partial(custom_httpx_client, verify_ssl=verify_ssl),
             max_sse_event_size=None,
-        ) as streams,
-        ClientSession(*streams) as session,
+        ) as (read, write),
+        ClientSession(read, write, message_handler=relay) as session,
     ):
-        app = await create_proxy_server(session)
+        app = await create_proxy_server(session, change_relay=relay)
         await app.run(
             read_stream,
             write_stream,
-            app.create_initialization_options(),
+            app.create_initialization_options(relay.notification_options),
         )
