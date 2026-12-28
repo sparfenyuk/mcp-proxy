@@ -282,6 +282,16 @@ that could not ask look exactly like one that was refused.
 `MCP_PROXY_ELICITATION_TIMEOUT` bounds the wait for an answer, in seconds, and defaults
 to 300. A client that never answers fails the tool call instead of pinning it open.
 
+Clients that speak MCP `2026-07-28` cannot receive a request from the server. For them the
+proxy pauses the running tool call and returns an `input_required` result with the question.
+The client sends the same call again with the answer and the `requestState` it was given,
+and the proxy continues the paused call instead of running the tool a second time. Each
+`requestState` works once, only for the same tool and arguments, and only on the proxy
+process that issued it. A paused call that no client returns to is cancelled 60 seconds
+after its question timed out. Until its question is answered or times out, a paused call
+counts as the one in flight, so questions from other calls on that server fail. Lower the
+timeout on a proxy that several people share.
+
 ## Named Servers
 
 - `NAME` is used in the URL path `/servers/NAME/`.

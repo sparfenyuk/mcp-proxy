@@ -16,7 +16,9 @@ from mcp.client.session import ClientSession
 from mcp.server import ServerRequestContext
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
+from .input_required import AskClient, PausableCalls, pausable_calls
 from .reconnecting_session import list_tools_with_progress
 
 logger = logging.getLogger(__name__)
@@ -47,18 +49,31 @@ class ElicitationRouter:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Elicitation timeout must be finite and positive")
         self._timeout = timeout
-        self._inflight: list[t.Any] = []
+        self._inflight: list[tuple[t.Any, AskClient | None]] = []
+
+    @property
+    def timeout(self) -> float:
+        """Seconds to wait for each client answer."""
+        return self._timeout
 
     @contextlib.contextmanager
-    def track(self, ctx: t.Any) -> t.Iterator[None]:  # noqa: ANN401
-        """Record one server request context for as long as its tool call runs."""
-        self._inflight.append(ctx)
+    def track(
+        self,
+        ctx: t.Any,  # noqa: ANN401
+        ask: AskClient | None = None,
+    ) -> t.Iterator[None]:
+        """Record one server request context for as long as its tool call runs.
+
+        `ask` replaces the request to the client where the client cannot receive one.
+        """
+        call = (ctx, ask)
+        self._inflight.append(call)
         try:
             yield
         finally:
-            self._inflight.remove(ctx)
+            self._inflight.remove(call)
 
-    async def __call__(
+    async def __call__(  # noqa: PLR0911
         self,
         context: t.Any,  # noqa: ANN401, ARG002
         params: types.ElicitRequestParams,
@@ -72,11 +87,13 @@ class ElicitationRouter:
                     f"{len(self._inflight)} tool calls in flight, expected exactly one"
                 ),
             )
-        ctx = self._inflight[0]
+        ctx, ask = self._inflight[0]
         related = str(ctx.request_id)
         logger.info("Forwarding elicitation to the client, related request %s", related)
         try:
             with anyio.fail_after(self._timeout):
+                if ask is not None:
+                    return await ask(params)
                 if isinstance(params, types.ElicitRequestFormParams):
                     schema = params.requested_schema
                     if hasattr(schema, "model_dump"):
@@ -194,7 +211,7 @@ async def _forward_request(
     )
 
 
-async def create_proxy_server(  # noqa: C901
+async def create_proxy_server(  # noqa: C901, PLR0915
     remote_app: ClientSession,
     *,
     elicitation_router: ElicitationRouter | None = None,
@@ -206,6 +223,15 @@ async def create_proxy_server(  # noqa: C901
     response = await remote_app.initialize()
     capabilities = response.capabilities
     server_info = response.server_info
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: server.Server[object]) -> t.AsyncIterator[object]:
+        if elicitation_router is None:
+            yield None
+            return
+        async with pausable_calls(elicitation_router.timeout) as calls:
+            yield calls
+
     app: server.Server[object] = server.Server(
         name=server_info.name,
         version=server_info.version,
@@ -214,6 +240,7 @@ async def create_proxy_server(  # noqa: C901
         website_url=server_info.website_url,
         icons=server_info.icons,
         instructions=response.instructions,
+        lifespan=_lifespan,
     )
 
     if capabilities.prompts:
@@ -331,36 +358,56 @@ async def create_proxy_server(  # noqa: C901
                 return await remote_app.list_tools(params=params)
             return await list_tools_with_progress(remote_app, params, callback)
 
-        app.add_request_handler("tools/list", types.PaginatedRequestParams, _list_tools)
+        async def _list_tools_while_paused(
+            ctx: ServerRequestContext[t.Any],
+            params: types.PaginatedRequestParams | None,
+        ) -> types.ListToolsResult:
+            calls: PausableCalls = ctx.lifespan_context
+            return await calls.list_tools(ctx, params, _list_tools)
+
+        app.add_request_handler(
+            "tools/list",
+            types.PaginatedRequestParams,
+            _list_tools_while_paused if elicitation_router else _list_tools,
+        )
 
         async def _call_tool(
             ctx: ServerRequestContext[t.Any],
             params: types.CallToolRequestParams,
-        ) -> types.CallToolResult:
-            try:
-                meta = _remote_meta(params.meta)
-                tracked = (
-                    elicitation_router.track(ctx)
-                    if elicitation_router
-                    else contextlib.nullcontext()
-                )
-                with tracked:
-                    result = await remote_app.call_tool(
-                        params.name,
-                        params.arguments or {},
-                        meta=meta,
-                        progress_callback=_progress_forwarder(
-                            ctx, meta.get("progress_token") if meta else None
-                        ),
+        ) -> types.CallToolResult | types.InputRequiredResult:
+            meta = _remote_meta(params.meta)
+
+            async def run(
+                ask: AskClient | None, progress: ProgressFnT | None
+            ) -> types.CallToolResult:
+                try:
+                    tracked = (
+                        elicitation_router.track(ctx, ask)
+                        if elicitation_router
+                        else contextlib.nullcontext()
                     )
-                return _with_structured_content_text(result)
-            except MCPError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                return types.CallToolResult(
-                    content=[types.TextContent(type="text", text=str(exc) or type(exc).__name__)],
-                    is_error=True,
-                )
+                    with tracked:
+                        result = await remote_app.call_tool(
+                            params.name,
+                            params.arguments or {},
+                            meta=meta,
+                            progress_callback=progress,
+                        )
+                    return _with_structured_content_text(result)
+                except MCPError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    text = str(exc) or type(exc).__name__
+                    return types.CallToolResult(
+                        content=[types.TextContent(type="text", text=text)],
+                        is_error=True,
+                    )
+
+            progress = _progress_forwarder(ctx, meta.get("progress_token") if meta else None)
+            if elicitation_router and ctx.protocol_version in MODERN_PROTOCOL_VERSIONS:
+                calls: PausableCalls = ctx.lifespan_context
+                return await calls.handle(ctx, params, run, progress)
+            return await run(None, progress)
 
         app.add_request_handler("tools/call", types.CallToolRequestParams, _call_tool)
 
