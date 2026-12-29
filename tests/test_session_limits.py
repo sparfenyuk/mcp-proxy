@@ -254,13 +254,19 @@ def test_named_config_and_cli_precedence(tmp_path: Path) -> None:
     assert overridden.session_idle_timeout is None
 
 
-def test_named_config_rejects_underflow_instead_of_disabling_cleanup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("literal", ['"1e-10000"', "1e-10000", "-1e-10000"])
+def test_named_config_rejects_underflow_instead_of_disabling_cleanup(
+    tmp_path: Path, literal: str
+) -> None:
     """The same timeout parser must fail safely for JSON-originated values."""
+    path = tmp_path / "servers.json"
+    # Write the literal directly so Python doesn't round it to zero before serialization.
+    path.write_text(
+        '{"mcpServers": {}, "mcpProxy": {"session_idle_timeout": ' + literal + "}}",
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match=r"mcpProxy\.session_idle_timeout"):
-        _settings(
-            "--named-server-config",
-            _config(tmp_path, {"session_idle_timeout": "1e-10000"}),
-        )
+        _settings("--named-server-config", str(path))
 
 
 @pytest.mark.parametrize(

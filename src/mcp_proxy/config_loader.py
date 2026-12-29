@@ -199,7 +199,8 @@ def load_proxy_options_from_file(config_file_path: str | Path) -> dict[str, Any]
     entries continue to contain only child process launch settings.
     """
     with Path(config_file_path).open(encoding="utf-8-sig") as stream:
-        document = json.load(stream)
+        # Preserve the timeout literal so float underflow cannot turn it into a disable flag.
+        document = json.load(stream, parse_float=str)
     if not isinstance(document, dict):
         raise TypeError("Named-server configuration must be a JSON object")
     options = document.get("mcpProxy", {})
