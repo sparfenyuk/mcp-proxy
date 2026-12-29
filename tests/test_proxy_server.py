@@ -574,6 +574,7 @@ async def test_call_tool_execution_errors_remain_tool_results(
     ("content", "structured_content", "expected_text"),
     [
         ([], {"answer": 42}, '{\n  "answer": 42\n}'),
+        ([], {"市场": "东京 📈"}, '{\n  "市场": "东京 📈"\n}'),
         (
             [
                 types.TextContent(type="text", text=" \n"),
