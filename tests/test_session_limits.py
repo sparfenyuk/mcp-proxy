@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -252,6 +253,29 @@ def test_named_config_and_cli_precedence(tmp_path: Path) -> None:
     overridden = _settings("--named-server-config", path, "--max-sessions", "10")
     assert overridden.max_sessions == 10
     assert overridden.session_idle_timeout is None
+
+
+def test_named_servers_and_limits_share_one_config_read() -> None:
+    """A process substitution supplies the configuration once, then reaches EOF."""
+    document = {
+        "mcpServers": {"weather": {"command": "weather-server"}},
+        "mcpProxy": {"max_sessions": 5, "session_idle_timeout": 90},
+    }
+    argv = ["mcp-proxy", "--named-server-config", "servers.json", "--max-sessions", "8"]
+    with (
+        patch("sys.argv", argv),
+        patch("mcp_proxy.config_loader.Path") as path,
+        patch("mcp_proxy.__main__.run_mcp_server") as run,
+    ):
+        opened = path.return_value.open
+        opened.side_effect = [StringIO(json.dumps(document)), StringIO()]
+        main()
+    opened.assert_called_once()
+    run.assert_awaited_once()
+    params = run.await_args.kwargs
+    assert params["named_server_params"]["weather"].command == "weather-server"
+    assert params["mcp_settings"].session_idle_timeout == 90
+    assert params["mcp_settings"].max_sessions == 8
 
 
 def test_named_config_rejects_underflow_instead_of_disabling_cleanup(tmp_path: Path) -> None:
