@@ -18,6 +18,7 @@ from urllib.parse import SplitResult, urlsplit
 
 import anyio
 import uvicorn
+from anyio.streams.memory import MemoryObjectSendStream
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server import Server as MCPServerSDK  # Renamed to avoid conflict
@@ -75,6 +76,7 @@ class MCPServerSettings:
     # "sdk" preserves the SDK's defaults; None explicitly disables a limit.
     session_idle_timeout: float | None | Literal["sdk"] = "sdk"
     max_sessions: int | None | Literal["sdk"] = "sdk"
+    parallel_named_startup: bool = False
 
 
 def _valid_bearer_token_bytes(token: bytes) -> bool:
@@ -518,12 +520,18 @@ class _StdioExitWatch:
         self.active: set[str | None] = set()
         self.closing: set[str | None] = set()
         self.startup_cancel_scope: anyio.CancelScope | None = None
-        self.startup_stage = "spawn"
+        self.startup_stages: dict[str | None, str] = {}
 
     def begin(self, identity: str | None) -> None:
         self.starting.add(identity)
         self.startup_exited.discard(identity)
-        self.startup_stage = "spawn"
+        self.startup_stages[identity] = "spawn"
+
+    def set_stage(self, identity: str | None, stage: str) -> None:
+        self.startup_stages[identity] = stage
+
+    def stage(self, identity: str | None) -> str:
+        return self.startup_stages.get(identity, "spawn")
 
     def activate(self, identity: str | None) -> None:
         if identity in self.startup_exited:
@@ -534,6 +542,7 @@ class _StdioExitWatch:
     def abandon(self, identity: str | None) -> None:
         self.starting.discard(identity)
         self.startup_exited.discard(identity)
+        self.startup_stages.pop(identity, None)
 
     @contextlib.asynccontextmanager
     async def client(
@@ -612,7 +621,7 @@ async def _prepare_stdio_server_routes(
     """Prepare one stdio backend and register its lifetimes on the supplied stack."""
     stdio_exit.begin(identity)
     stdio_streams = await stack.enter_async_context(stdio_exit.client(params, identity))
-    stdio_exit.startup_stage = "session"
+    stdio_exit.set_stage(identity, "session")
     # Only wire elicitation when the response stream stays open. In json_response
     # mode the POST returns one buffered body, so a request the proxied server makes
     # mid-tool-call cannot reach the client; advertising a capability that cannot be
@@ -621,11 +630,11 @@ async def _prepare_stdio_server_routes(
     session = await stack.enter_async_context(
         ClientSession(*stdio_streams, elicitation_callback=elicitation_router),
     )
-    stdio_exit.startup_stage = "initialize"
+    stdio_exit.set_stage(identity, "initialize")
     with anyio.fail_after(settings.initialization_timeout):
         proxy = await create_proxy_server(session, elicitation_router=elicitation_router)
 
-    stdio_exit.startup_stage = "routes"
+    stdio_exit.set_stage(identity, "routes")
     instance_routes, http_manager = create_single_instance_routes(
         proxy,
         stateless_instance=settings.stateless,
@@ -633,7 +642,7 @@ async def _prepare_stdio_server_routes(
         session_idle_timeout=settings.session_idle_timeout,
         max_sessions=settings.max_sessions,
     )
-    stdio_exit.startup_stage = "manager"
+    stdio_exit.set_stage(identity, "manager")
     await stack.enter_async_context(http_manager.run())
     stdio_exit.activate(identity)
     return instance_routes
@@ -682,11 +691,12 @@ async def _prepare_named_stdio_server_routes(
             name,
         )
     except BaseException as error:
+        stage = stdio_exit.stage(name)
         try:
             await attempt_stack.aclose()
         finally:
             stdio_exit.abandon(name)
-        category = _named_startup_failure_category(error, stdio_exit.startup_stage)
+        category = _named_startup_failure_category(error, stage)
         if category is not None:
             raise _StdioStartupFailureError(category) from None
         raise
@@ -758,6 +768,177 @@ def _capture_sigterm(on_signal: Callable[[], None]) -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
+def _log_named_server_start(name: str, params: StdioServerParameters) -> None:
+    logger.info(
+        "Setting up named server '%s': %s %s",
+        name,
+        params.command,
+        " ".join(params.args),
+    )
+
+
+def _mount_parallel_outcomes(
+    named_items: list[tuple[str, StdioServerParameters]],
+    outcomes: dict[str, list[BaseRoute] | BaseException],
+    has_default_name_collision: bool,
+) -> tuple[list[BaseRoute], dict[str, StdioServerParameters]]:
+    routes: list[BaseRoute] = []
+    active_params: dict[str, StdioServerParameters] = {}
+    for name, params in named_items:
+        status_key = _server_status_key(name, has_default_name_collision)
+        outcome = outcomes[name]
+        if isinstance(outcome, BaseException):
+            assert isinstance(outcome, _StdioStartupFailureError)  # noqa: S101
+            _global_status["server_instances"][status_key] = "failed"
+            logger.warning("Skipping named server '%s' after %s", name, outcome.category)
+            continue
+        routes.append(Mount(f"/servers/{name}", routes=outcome))
+        active_params[name] = params
+        _global_status["server_instances"][status_key] = "configured"
+    return routes, active_params
+
+
+async def _run_parallel_named_backend(
+    name: str,
+    params: StdioServerParameters,
+    stdio_exit: _StdioExitWatch,
+    mcp_settings: MCPServerSettings,
+    send: MemoryObjectSendStream[tuple[str, list[BaseRoute] | BaseException]],
+) -> None:
+    """Own one named backend's lifetimes inside its worker task."""
+    ready = False
+    try:
+        async with contextlib.AsyncExitStack() as worker_stack:
+            routes = await _prepare_named_stdio_server_routes(
+                worker_stack,
+                stdio_exit,
+                params,
+                mcp_settings,
+                name,
+            )
+            send.send_nowait((name, routes))
+            ready = True
+            await anyio.sleep_forever()
+    except anyio.get_cancelled_exc_class():
+        raise
+    except BaseException as error:
+        if ready:
+            raise
+        send.send_nowait((name, error))
+
+
+@contextlib.asynccontextmanager
+async def _run_parallel_named_servers(
+    stdio_exit: _StdioExitWatch,
+    named_items: list[tuple[str, StdioServerParameters]],
+    mcp_settings: MCPServerSettings,
+    has_default_name_collision: bool,
+) -> AsyncIterator[tuple[list[BaseRoute], dict[str, StdioServerParameters]]]:
+    """Prepare named backends concurrently; each worker owns its backends' lifetimes."""
+    for name, params in named_items:
+        _log_named_server_start(name, params)
+    send, receive = anyio.create_memory_object_stream[
+        tuple[str, list[BaseRoute] | BaseException]
+    ](len(named_items))
+
+    fatal_error: BaseException | None = None
+    async with anyio.create_task_group() as task_group:
+        for name, params in named_items:
+            task_group.start_soon(
+                _run_parallel_named_backend,
+                name,
+                params,
+                stdio_exit,
+                mcp_settings,
+                send,
+            )
+
+        outcomes: dict[str, list[BaseRoute] | BaseException] = {}
+        for _ in named_items:
+            name, outcome = await receive.receive()
+            outcomes[name] = outcome
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome,
+                _StdioStartupFailureError,
+            ):
+                fatal_error = outcome
+
+        if fatal_error is None:
+            routes, active_params = _mount_parallel_outcomes(
+                named_items,
+                outcomes,
+                has_default_name_collision,
+            )
+            try:
+                yield routes, active_params
+            finally:
+                task_group.cancel_scope.cancel()
+        else:
+            task_group.cancel_scope.cancel()
+
+    if fatal_error is not None:
+        raise fatal_error
+
+
+async def _setup_named_servers_sequential(
+    stack: contextlib.AsyncExitStack,
+    stdio_exit: _StdioExitWatch,
+    named_items: list[tuple[str, StdioServerParameters]],
+    mcp_settings: MCPServerSettings,
+    has_default_name_collision: bool,
+) -> tuple[list[BaseRoute], dict[str, StdioServerParameters]]:
+    """Prepare named backends one at a time in configuration order."""
+    routes: list[BaseRoute] = []
+    active_params: dict[str, StdioServerParameters] = {}
+    for name, params in named_items:
+        status_key = _server_status_key(name, has_default_name_collision)
+        _log_named_server_start(name, params)
+        try:
+            instance_routes = await _prepare_named_stdio_server_routes(
+                stack,
+                stdio_exit,
+                params,
+                mcp_settings,
+                name,
+            )
+        except _StdioStartupFailureError as error:
+            _global_status["server_instances"][status_key] = "failed"
+            logger.warning("Skipping named server '%s' after %s", name, error.category)
+            continue
+        routes.append(Mount(f"/servers/{name}", routes=instance_routes))
+        active_params[name] = params
+        _global_status["server_instances"][status_key] = "configured"
+    return routes, active_params
+
+
+async def _setup_named_servers(
+    stack: contextlib.AsyncExitStack,
+    stdio_exit: _StdioExitWatch,
+    named_server_params: dict[str, StdioServerParameters],
+    mcp_settings: MCPServerSettings,
+    has_default_name_collision: bool,
+) -> tuple[list[BaseRoute], dict[str, StdioServerParameters]]:
+    named_items = list(named_server_params.items())
+    if not named_items:
+        return [], {}
+    if mcp_settings.parallel_named_startup:
+        return await stack.enter_async_context(
+            _run_parallel_named_servers(
+                stdio_exit,
+                named_items,
+                mcp_settings,
+                has_default_name_collision,
+            )
+        )
+    return await _setup_named_servers_sequential(
+        stack,
+        stdio_exit,
+        named_items,
+        mcp_settings,
+        has_default_name_collision,
+    )
+
+
 async def _serve_mcp_server(
     mcp_settings: MCPServerSettings,
     default_server_params: StdioServerParameters | None,
@@ -802,32 +983,14 @@ async def _serve_mcp_server(
             _global_status["server_instances"][default_status_key] = "configured"
 
         # Setup named servers
-        for name, params in named_server_params.items():
-            status_key = _server_status_key(name, has_default_name_collision)
-            logger.info(
-                "Setting up named server '%s': %s %s",
-                name,
-                params.command,
-                " ".join(params.args),
-            )
-            try:
-                instance_routes_named = await _prepare_named_stdio_server_routes(
-                    stack,
-                    stdio_exit,
-                    params,
-                    mcp_settings,
-                    name,
-                )
-            except _StdioStartupFailureError as error:
-                _global_status["server_instances"][status_key] = "failed"
-                logger.warning("Skipping named server '%s' after %s", name, error.category)
-                continue
-
-            # Mount these routes under /servers/<name>/
-            server_mount = Mount(f"/servers/{name}", routes=instance_routes_named)
-            all_routes.append(server_mount)
-            active_named_server_params[name] = params
-            _global_status["server_instances"][status_key] = "configured"
+        named_routes, active_named_server_params = await _setup_named_servers(
+            stack,
+            stdio_exit,
+            named_server_params,
+            mcp_settings,
+            has_default_name_collision,
+        )
+        all_routes.extend(named_routes)
 
         if not default_server_params and not named_server_params:
             logger.error("No servers configured to run.")
