@@ -101,6 +101,12 @@ def _validated_entry(
     return command, command_args, env
 
 
+def _read_config_document(config_file_path: str | Path) -> object:
+    """Decode the same JSON format for server definitions and proxy options."""
+    with Path(config_file_path).open(encoding="utf-8-sig") as stream:
+        return json.load(stream)
+
+
 def load_named_server_configs_from_file(
     config_file_path: str | Path,
     base_env: dict[str, str],
@@ -119,12 +125,20 @@ def load_named_server_configs_from_file(
         json.JSONDecodeError: If the config file contains invalid JSON.
         ValueError: If the config file format is invalid.
     """
+    servers, _ = load_named_servers_and_document(config_file_path, base_env)
+    return servers
+
+
+def load_named_servers_and_document(
+    config_file_path: str | Path,
+    base_env: dict[str, str],
+) -> tuple[dict[str, StdioServerParameters], dict[str, Any]]:
+    """Load named servers and retain their JSON document for global proxy settings."""
     named_stdio_params: dict[str, StdioServerParameters] = {}
     logger.info("Loading named server configurations from: %s", config_file_path)
 
     try:
-        with Path(config_file_path).open(encoding="utf-8-sig") as f:
-            config_data = json.load(f)
+        config_data = _read_config_document(config_file_path)
     except FileNotFoundError:
         logger.exception("Configuration file not found: %s", config_file_path)
         raise
@@ -189,7 +203,7 @@ def load_named_server_configs_from_file(
             " ".join(command_args),
         )
 
-    return named_stdio_params
+    return named_stdio_params, config_data
 
 
 def load_proxy_options_from_file(config_file_path: str | Path) -> dict[str, Any]:
@@ -198,8 +212,11 @@ def load_proxy_options_from_file(config_file_path: str | Path) -> dict[str, Any]
     The mcpProxy section applies to all HTTP routes; individual mcpServers
     entries continue to contain only child process launch settings.
     """
-    with Path(config_file_path).open(encoding="utf-8-sig") as stream:
-        document = json.load(stream)
+    return proxy_options_from_document(_read_config_document(config_file_path))
+
+
+def proxy_options_from_document(document: object) -> dict[str, Any]:
+    """Extract the global transport limits from a parsed named-server configuration."""
     if not isinstance(document, dict):
         raise TypeError("Named-server configuration must be a JSON object")
     options = document.get("mcpProxy", {})

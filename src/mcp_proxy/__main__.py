@@ -24,8 +24,9 @@ from mcp.client.stdio import StdioServerParameters
 
 from .config_loader import (
     is_valid_named_server_name,
-    load_named_server_configs_from_file,
+    load_named_servers_and_document,
     load_proxy_options_from_file,
+    proxy_options_from_document,
 )
 from .mcp_server import DEFAULT_EXPOSE_HEADERS, MCPServerSettings, run_mcp_server
 from .oauth import OAuth2ClientCredentials
@@ -539,10 +540,10 @@ def _load_named_servers_from_config(
     config_path: str,
     base_env: dict[str, str],
     logger: logging.Logger,
-) -> dict[str, StdioServerParameters]:
-    """Load named server configurations from a file."""
+) -> tuple[dict[str, StdioServerParameters], dict[str, t.Any]]:
+    """Read both sections once, including when the configuration comes from a pipe."""
     try:
-        return load_named_server_configs_from_file(config_path, base_env)
+        return load_named_servers_and_document(config_path, base_env)
     except (FileNotFoundError, json.JSONDecodeError, ValueError):
         # Specific errors are already logged by the loader function
         # We log a generic message here before exiting
@@ -616,7 +617,10 @@ def _configure_named_servers_from_cli(
     return named_stdio_params
 
 
-def _create_mcp_settings(args_parsed: argparse.Namespace) -> MCPServerSettings:
+def _create_mcp_settings(
+    args_parsed: argparse.Namespace,
+    config_document: dict[str, t.Any] | None = None,
+) -> MCPServerSettings:
     """Create MCP server settings from parsed arguments."""
     expose_headers = (
         list(DEFAULT_EXPOSE_HEADERS)
@@ -633,7 +637,11 @@ def _create_mcp_settings(args_parsed: argparse.Namespace) -> MCPServerSettings:
     )
     max_sessions: int | None | t.Literal["sdk"] = getattr(args_parsed, "max_sessions", "sdk")
     if args_parsed.named_server_config:
-        options = load_proxy_options_from_file(args_parsed.named_server_config)
+        options = (
+            proxy_options_from_document(config_document)
+            if config_document is not None
+            else load_proxy_options_from_file(args_parsed.named_server_config)
+        )
         for key, raw in options.items():
             if isinstance(raw, bool):
                 message = f"Invalid mcpProxy.{key}: boolean values are not limits"
@@ -720,12 +728,13 @@ def main() -> None:
 
     # Configure named servers
     named_stdio_params: dict[str, StdioServerParameters] = {}
+    config_document = None
     if args_parsed.named_server_config:
         if args_parsed.named_server_definitions:
             logger.warning(
                 "--named-server CLI arguments are ignored when --named-server-config is provided.",
             )
-        named_stdio_params = _load_named_servers_from_config(
+        named_stdio_params, config_document = _load_named_servers_from_config(
             args_parsed.named_server_config,
             base_env,
             logger,
@@ -747,7 +756,7 @@ def main() -> None:
 
     # Create MCP server settings and run the server
     try:
-        mcp_settings = _create_mcp_settings(args_parsed)
+        mcp_settings = _create_mcp_settings(args_parsed, config_document)
     except (ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
     try:
