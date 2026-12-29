@@ -127,7 +127,7 @@ def _with_structured_content_text(result: types.CallToolResult) -> types.CallToo
                     *result.content,
                     types.TextContent(
                         type="text",
-                        text=json.dumps(result.structured_content, indent=2),
+                        text=json.dumps(result.structured_content, indent=2, ensure_ascii=False),
                     ),
                 ],
             },
