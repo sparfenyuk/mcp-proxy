@@ -364,6 +364,24 @@ def test_initialization_timeout_settings(parser: ArgumentParser, value: str | No
 
 
 @pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], False),
+        (["--parallel-named-startup"], True),
+        (["--no-parallel-named-startup"], False),
+    ],
+)
+def test_parallel_named_startup_settings(
+    parser: ArgumentParser,
+    flags: list[str],
+    expected: bool,
+) -> None:
+    """Opt in to concurrent named-server initialization without changing the default."""
+    args = parser.parse_args([*flags, "uvx", "mcp-server-fetch"])
+    assert _create_mcp_settings(args).parallel_named_startup is expected
+
+
+@pytest.mark.parametrize(
     "oauth_flags",
     [
         ["--client-id", "client-id-value"],

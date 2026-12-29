@@ -33,6 +33,7 @@ from sse_starlette import sse as sse_module
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.routing import BaseRoute
 
 from mcp_proxy.__main__ import _setup_logging
 from mcp_proxy.httpx_client import custom_httpx_client
@@ -490,6 +491,7 @@ async def _start_named_stdio_proxy(
     servers: list[tuple[str, str]],
     *,
     initialization_timeout: float = 1,
+    parallel: bool = False,
 ) -> asyncio.subprocess.Process:
     command = [
         sys.executable,
@@ -502,6 +504,8 @@ async def _start_named_stdio_proxy(
         "--initialization-timeout",
         str(initialization_timeout),
     ]
+    if parallel:
+        command.append("--parallel-named-startup")
     for name, server_command in servers:
         command.extend(["--named-server", name, server_command])
     return await asyncio.create_subprocess_exec(
@@ -1247,6 +1251,141 @@ async def test_run_mcp_server_with_named_servers(
         mock_server_instance.serve.assert_called_once()
 
 
+async def test_parallel_named_startup_overlaps_backends(
+    mock_stdio_params: StdioServerParameters,
+) -> None:
+    """Opt-in parallel startup prepares named backends concurrently."""
+    from mcp_proxy.mcp_server import _global_status  # noqa: PLC0415
+
+    _global_status["server_instances"].clear()
+    settings = MCPServerSettings(
+        bind_host="127.0.0.1",
+        port=0,
+        parallel_named_startup=True,
+    )
+    active = 0
+    peak = 0
+    both_started = asyncio.Event()
+
+    async def fake_prepare(
+        _stack: contextlib.AsyncExitStack,
+        _stdio_exit: _StdioExitWatch,
+        _params: StdioServerParameters,
+        _settings: MCPServerSettings,
+        _name: str,
+    ) -> list[BaseRoute]:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1)
+        active -= 1
+        return []
+
+    with (
+        patch(
+            "mcp_proxy.mcp_server._prepare_named_stdio_server_routes",
+            side_effect=fake_prepare,
+        ) as mock_prepare,
+        patch("uvicorn.Server") as mock_uvicorn_server,
+    ):
+        mock_uvicorn_server.return_value = AsyncMock()
+        await run_mcp_server(
+            settings,
+            None,
+            {"first": mock_stdio_params, "second": mock_stdio_params},
+        )
+
+    assert peak == 2
+    assert mock_prepare.await_count == 2
+    assert _global_status["server_instances"] == {
+        "first": "configured",
+        "second": "configured",
+    }
+    mock_uvicorn_server.return_value.serve.assert_awaited_once()
+
+
+async def test_parallel_named_startup_skips_failed_backend(
+    mock_stdio_params: StdioServerParameters,
+) -> None:
+    """A supported startup failure still leaves healthy parallel siblings configured."""
+    from mcp_proxy.mcp_server import (  # noqa: PLC0415
+        _global_status,
+        _StdioStartupFailureError,
+    )
+
+    _global_status["server_instances"].clear()
+    settings = MCPServerSettings(
+        bind_host="127.0.0.1",
+        port=0,
+        parallel_named_startup=True,
+    )
+
+    async def fake_prepare(
+        _stack: contextlib.AsyncExitStack,
+        _stdio_exit: _StdioExitWatch,
+        _params: StdioServerParameters,
+        _settings: MCPServerSettings,
+        name: str,
+    ) -> list[BaseRoute]:
+        if name == "broken":
+            raise _StdioStartupFailureError("spawn")
+        return []
+
+    with (
+        patch(
+            "mcp_proxy.mcp_server._prepare_named_stdio_server_routes",
+            side_effect=fake_prepare,
+        ),
+        patch("uvicorn.Server") as mock_uvicorn_server,
+    ):
+        mock_uvicorn_server.return_value = AsyncMock()
+        await run_mcp_server(
+            settings,
+            None,
+            {"good": mock_stdio_params, "broken": mock_stdio_params},
+        )
+
+    assert _global_status["server_instances"] == {
+        "good": "configured",
+        "broken": "failed",
+    }
+    mock_uvicorn_server.return_value.serve.assert_awaited_once()
+
+
+async def test_parallel_named_startup_propagates_fatal_backend_error(
+    mock_stdio_params: StdioServerParameters,
+) -> None:
+    """Unsupported parallel startup errors abort instead of being skipped."""
+    settings = MCPServerSettings(
+        bind_host="127.0.0.1",
+        port=0,
+        parallel_named_startup=True,
+    )
+
+    async def fake_prepare(
+        _stack: contextlib.AsyncExitStack,
+        _stdio_exit: _StdioExitWatch,
+        _params: StdioServerParameters,
+        _settings: MCPServerSettings,
+        _name: str,
+    ) -> list[BaseRoute]:
+        raise RuntimeError("fatal startup failure")
+
+    with (
+        patch(
+            "mcp_proxy.mcp_server._prepare_named_stdio_server_routes",
+            side_effect=fake_prepare,
+        ),
+        patch("uvicorn.Server") as mock_uvicorn_server,
+        pytest.raises(RuntimeError, match="fatal startup failure"),
+    ):
+        await run_mcp_server(settings, None, {"broken": mock_stdio_params})
+
+    mock_uvicorn_server.assert_not_called()
+
+
 async def test_run_mcp_server_with_cors_middleware(
     mock_stdio_params: StdioServerParameters,
 ) -> None:
@@ -1932,6 +2071,42 @@ async def test_named_stdio_startup_failure_keeps_healthy_siblings_serving(  # no
                 _assert_pid_reaped(pid_file)
 
     assert process.returncode is not None
+
+
+async def test_parallel_named_startup_serves_and_cleans_up_children(tmp_path: Path) -> None:
+    """Concurrent named startup serves every backend and cleans them up on graceful shutdown."""
+    pids = []
+    stopped = []
+    servers: list[tuple[str, str]] = []
+    for name in ("alpha", "beta"):
+        pid_file = tmp_path / f"{name}-pid"
+        stopped_file = tmp_path / f"{name}-stopped"
+        script = tmp_path / f"{name}.py"
+        script.write_text(_issue198_stdio_server_script(name, pid_file, stopped_file))
+        pids.append(pid_file)
+        stopped.append(stopped_file)
+        servers.append((name, shlex.join([sys.executable, str(script)])))
+
+    process = await _start_named_stdio_proxy(servers, initialization_timeout=5, parallel=True)
+    try:
+        base_url, _ = await _wait_for_proxy_url(process)
+        await _wait_for_proxy_ready(base_url, "/servers/alpha/healthz")
+        await _exercise_backend(base_url, "/servers/alpha", "issue198-alpha")
+        await _exercise_backend(base_url, "/servers/beta", "issue198-beta")
+        async with custom_httpx_client(timeout=httpx2.Timeout(8)) as client:
+            status_response = await client.get(f"{base_url}/status")
+        assert status_response.json()["server_instances"] == {
+            "alpha": "configured",
+            "beta": "configured",
+        }
+    finally:
+        await _stop_stdio_proxy(process)
+
+    if sys.platform != "win32":
+        # Windows process termination is forceful and does not flush child finally blocks.
+        for stopped_file, pid_file in zip(stopped, pids, strict=True):
+            await _wait_for_file(stopped_file)
+            _assert_pid_reaped(pid_file)
 
 
 @pytest.mark.skipif(

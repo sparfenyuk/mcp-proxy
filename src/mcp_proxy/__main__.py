@@ -368,6 +368,14 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
         default=True,
     )
     mcp_server_group.add_argument(
+        "--parallel-named-startup",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Initialize named stdio servers concurrently. Default is False (one at a time)"
+        ),
+    )
+    mcp_server_group.add_argument(
         "--sse-port",
         type=_valid_port,
         default=None,
@@ -657,6 +665,7 @@ def _create_mcp_settings(args_parsed: argparse.Namespace) -> MCPServerSettings:
         port=port if port is not None else 0,
         stateless=args_parsed.stateless,
         json_response=args_parsed.json_response,
+        parallel_named_startup=args_parsed.parallel_named_startup,
         initialization_timeout=args_parsed.initialization_timeout,
         allow_origins=args_parsed.allow_origin if len(args_parsed.allow_origin) > 0 else None,
         allowed_hosts=args_parsed.allowed_host,
