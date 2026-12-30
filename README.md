@@ -420,8 +420,8 @@ all possible server-specific system libraries. Installing tools with
 dependencies that are not already cached still requires network access.
 
 ```bash
-docker run --rm -t ghcr.io/sparfenyuk/mcp-proxy:v0.12.0 --help
-docker run --rm -t sparfenyuk/mcp-proxy:v0.12.0 --help
+docker run --rm -t ghcr.io/sparfenyuk/mcp-proxy:v0.15.4 --help
+docker run --rm -t sparfenyuk/mcp-proxy:v0.15.4 --help
 ```
 
 ### Troubleshooting
