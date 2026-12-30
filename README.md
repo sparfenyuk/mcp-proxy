@@ -84,6 +84,10 @@ forces verification; the existing `--no-verify-ssl` / `--verify-ssl false` flags
 explicitly disable it for both. OAuth2 client credentials tokens are cached until
 30 seconds before expiry; missing expiry causes a fresh token request next time.
 
+In reverse client mode the stdio stream stays open, so the proxy forwards an
+`elicitation/create` from the remote server to the local MCP client. Routing uses
+the same single-in-flight rule and `MCP_PROXY_ELICITATION_TIMEOUT` as server mode.
+
 In reverse Streamable HTTP mode, an HTTP `404` on a `POST` for an established upstream session marks that session lost. The operation that received the `404` is never retried; its failure follows the existing proxy handling, and the server may already have applied it. A later explicit request may use a replacement session only when its complete initialization handshake matches the original, including unknown top-level vendor fields captured before SDK model validation. If the complete wire handshake is unavailable, the proxy refuses the connection. The proxy does not restore subscriptions, logging levels, or other upstream session-local state; after stateful resource or logging operations, or when the handshake changes, it refuses later requests and the MCP client must restart. Progress notifications are sent only to the current healthy session and are not buffered or replayed.
 
 Arguments

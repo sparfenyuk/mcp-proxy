@@ -8,7 +8,7 @@ from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 
 from .httpx_client import custom_httpx_client
-from .proxy_server import create_proxy_server
+from .proxy_server import ElicitationRouter, create_proxy_server
 from .stdio import stdio_client_lifespan
 
 
@@ -27,6 +27,9 @@ async def run_sse_client(
         verify_ssl: Control SSL verification. Use False to disable
             or a path to a certificate bundle.
     """
+    # stdio stays open for the life of the reverse client, so a remote
+    # elicitation can reach the local MCP client during a tool call.
+    elicitation_router = ElicitationRouter()
     async with (
         stdio_client_lifespan() as (read_stream, write_stream),
         sse_client(
@@ -35,10 +38,14 @@ async def run_sse_client(
             auth=auth,
             httpx_client_factory=partial(custom_httpx_client, verify_ssl=verify_ssl),
             max_sse_event_size=None,
-        ) as streams,
-        ClientSession(*streams) as session,
+        ) as (read_stream_remote, write_stream_remote),
+        ClientSession(
+            read_stream_remote,
+            write_stream_remote,
+            elicitation_callback=elicitation_router,
+        ) as session,
     ):
-        app = await create_proxy_server(session)
+        app = await create_proxy_server(session, elicitation_router=elicitation_router)
         await app.run(
             read_stream,
             write_stream,

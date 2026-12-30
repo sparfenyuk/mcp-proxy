@@ -3,7 +3,8 @@
 An elicitation from a proxied server is a fresh request on its own session, with no
 reference to the tool call that triggered it, so the proxy can only route one while
 exactly one tool call is in flight. These cover that rule, the two elicitation modes,
-and the full path from a proxied server out to the connected client.
+the full path from a proxied server out to the connected client, and the reverse
+path from a remote HTTP server to a stdio client.
 """
 
 import asyncio
@@ -19,14 +20,24 @@ from unittest.mock import AsyncMock, MagicMock
 import anyio
 import httpx2
 import pytest
+import uvicorn
 from mcp import types
 from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import Server
+from sse_starlette.sse import AppStatus
+from starlette.applications import Starlette
 
+from mcp_proxy.mcp_server import create_single_instance_routes
 from mcp_proxy.proxy_server import ElicitationRouter, create_proxy_server
 from tests.in_memory import create_connected_server_and_client_session, lists_tools
-from tests.test_mcp_server import _stop_stdio_proxy, _wait_for_proxy_url
+from tests.test_mcp_server import (
+    BackgroundServer,
+    _isolated_sse_server_lifetime,
+    _stop_stdio_proxy,
+    _wait_for_proxy_url,
+)
 
 FORM_PARAMS = types.ElicitRequestFormParams(
     message="Approve this?",
@@ -311,3 +322,84 @@ async def test_cli_elicitation_roundtrip(tmp_path: Path, *, named: bool, mode: s
             with contextlib.suppress(asyncio.CancelledError):
                 await output
         await _stop_stdio_proxy(process)
+
+
+def _elicitation_http_app(backend: Server[t.Any]) -> Starlette:
+    """Serve SSE and streaming Streamable HTTP so a mid-call elicitation can return."""
+    routes, http_manager = create_single_instance_routes(
+        backend,
+        stateless_instance=False,
+        json_response=False,
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> t.AsyncIterator[None]:
+        async with http_manager.run():
+            yield
+
+    app = Starlette(routes=routes, lifespan=lifespan)
+    app.router.redirect_slashes = False
+    return app
+
+
+@pytest.mark.parametrize(("transport", "path"), [("sse", "/sse"), ("streamablehttp", "/mcp")])
+async def test_reverse_cli_forwards_elicitation_to_the_stdio_client(
+    transport: str,
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A remote server's elicitation must reach the stdio client of a reverse proxy."""
+    monkeypatch.setattr(AppStatus, "should_exit", False)
+    monkeypatch.setattr(AppStatus, "enable_automatic_graceful_drain", False)
+
+    backend: Server[t.Any] = Server("reverse-elicit")
+
+    @lists_tools(backend)  # type: ignore[no-untyped-call,misc]
+    async def _list_tools() -> list[types.Tool]:
+        return [
+            types.Tool(
+                name="approve",
+                description="Asks before acting",
+                input_schema={"type": "object", "properties": {}},
+            ),
+        ]
+
+    async def _call_tool(
+        ctx: t.Any,  # noqa: ANN401
+        _params: types.CallToolRequestParams,
+    ) -> types.CallToolResult:
+        answer = await ctx.session.elicit_form(
+            message="Approve this?",
+            requested_schema={"type": "object", "properties": {}},
+        )
+        return types.CallToolResult(content=[types.TextContent(type="text", text=answer.action)])
+
+    backend.add_request_handler("tools/call", types.CallToolRequestParams, _call_tool)
+
+    asked: list[str] = []
+
+    async def answer(_context: object, params: types.ElicitRequestParams) -> types.ElicitResult:
+        asked.append(params.message)
+        return types.ElicitResult(action="accept", content={})
+
+    server = BackgroundServer(
+        uvicorn.Config(_elicitation_http_app(backend), port=0, log_level="error"),
+    )
+    async with _isolated_sse_server_lifetime(), server.run_in_background():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "mcp_proxy", "--transport", transport, server.url + path],
+            env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
+        )
+        with anyio.fail_after(20):
+            async with (
+                stdio_client(params) as streams,
+                ClientSession(*streams, elicitation_callback=answer) as session,
+            ):
+                await session.initialize()
+                result = await session.call_tool("approve", {})
+
+    assert asked == ["Approve this?"]
+    assert not result.is_error
+    assert isinstance(result.content[0], types.TextContent)
+    assert result.content[0].text == "accept"
