@@ -164,6 +164,7 @@ async def run_streamablehttp_client(
                     _ObservedInput(cast("Any", read), observer),
                 ),
                 write,
+                validate_tool_results=False,
             ) as session,
         ):
             yield session

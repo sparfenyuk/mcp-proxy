@@ -36,7 +36,7 @@ async def run_sse_client(
             httpx_client_factory=partial(custom_httpx_client, verify_ssl=verify_ssl),
             max_sse_event_size=None,
         ) as streams,
-        ClientSession(*streams) as session,
+        ClientSession(*streams, validate_tool_results=False) as session,
     ):
         app = await create_proxy_server(session)
         await app.run(

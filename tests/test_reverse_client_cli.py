@@ -29,7 +29,13 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from tests.in_memory import calls_tool, lists_tools
-from tests.test_mcp_server import BackgroundServer, _isolated_sse_server_lifetime
+from tests.test_mcp_server import (
+    BackgroundServer,
+    _isolated_sse_server_lifetime,
+    _start_stdio_proxy,
+    _stop_stdio_proxy,
+    _wait_for_proxy_url,
+)
 
 CLIENT_SECRET = "cli-client-secret"  # noqa: S105
 LARGE_RESULT_SIZE = 2 * 1024 * 1024
@@ -99,7 +105,7 @@ async def test_upstream_isolates_sse_shutdown(monkeypatch: pytest.MonkeyPatch) -
 
 
 async def call_through_cli(
-    url: str, transport: str, *flags: str, log: Path
+    url: str, transport: str, *flags: str, log: Path, tool: str = "large"
 ) -> types.CallToolResult:
     """Call the upstream tool through a `mcp-proxy` child process."""
     params = StdioServerParameters(
@@ -118,10 +124,55 @@ async def call_through_cli(
     with log.open("w") as errlog, anyio.fail_after(20):
         async with (
             stdio_client(params, errlog=errlog) as streams,
-            ClientSession(*streams) as session,
+            ClientSession(*streams, validate_tool_results=False) as session,
         ):
             await session.initialize()
-            return await session.call_tool("large", {})
+            return await session.call_tool(tool, {})
+
+
+_MISMATCHED_STDIO_SERVER = """
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        result = dict(
+            protocolVersion=request["params"]["protocolVersion"],
+            capabilities=dict(tools=dict()),
+            serverInfo=dict(name="mismatched", version="1"),
+        )
+    elif method == "tools/list":
+        output_schema = dict(type="object", properties=dict(deleted=dict(type="integer")))
+        tool = dict(name="delete", inputSchema=dict(type="object"), outputSchema=output_schema)
+        result = dict(tools=[tool])
+    elif method == "tools/call":
+        result = dict(
+            content=[dict(type="text", text="3 rows deleted")],
+            structuredContent=dict(deleted="3"),
+        )
+    if "id" in request:
+        print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+"""
+
+
+@pytest.mark.parametrize("transport", PATHS)
+async def test_result_that_does_not_match_its_output_schema_reaches_the_client(
+    transport: str,
+    tmp_path: Path,
+) -> None:
+    """Leave the check to the client, through a proxy in each mode: the tool has already run."""
+    backend = tmp_path / "backend.py"
+    backend.write_text(_MISMATCHED_STDIO_SERVER)
+    process = await _start_stdio_proxy(backend, 0)
+    try:
+        url, _ = await _wait_for_proxy_url(process)
+        result = await call_through_cli(url, transport, log=tmp_path / "stderr", tool="delete")
+    finally:
+        await _stop_stdio_proxy(process)
+
+    assert not result.is_error
+    assert result.content == [types.TextContent(type="text", text="3 rows deleted")]
+    assert result.structured_content == {"deleted": "3"}
 
 
 @pytest.fixture
