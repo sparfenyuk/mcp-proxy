@@ -83,6 +83,9 @@ applies to OAuth2 token requests and MCP resource requests. `--verify-ssl true`
 forces verification; the existing `--no-verify-ssl` / `--verify-ssl false` flags
 explicitly disable it for both. OAuth2 client credentials tokens are cached until
 30 seconds before expiry; missing expiry causes a fresh token request next time.
+An HTTP `401` from the MCP server discards the cached token without retrying the
+rejected request, so the next request fetches a fresh one. In SSE mode, a `401`
+still ends the connection.
 
 In reverse Streamable HTTP mode, an HTTP `404` on a `POST` for an established upstream session marks that session lost. The operation that received the `404` is never retried; its failure follows the existing proxy handling, and the server may already have applied it. A later explicit request may use a replacement session only when its complete initialization handshake matches the original, including unknown top-level vendor fields captured before SDK model validation. If the complete wire handshake is unavailable, the proxy refuses the connection. The proxy does not restore subscriptions, logging levels, or other upstream session-local state; after stateful resource or logging operations, or when the handshake changes, it refuses later requests and the MCP client must restart. Progress notifications are sent only to the current healthy session and are not buffered or replayed.
 
