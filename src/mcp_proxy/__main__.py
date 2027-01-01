@@ -430,6 +430,22 @@ def _setup_logging(*, level: str, debug: bool) -> logging.Logger:
     return logging.getLogger(__name__)
 
 
+def _build_client_headers(
+    cli_headers: list[tuple[str, str]],
+    auth: Auth | None,
+) -> dict[str, str]:
+    """Merge --headers and API_ACCESS_TOKEN into one entry per case-insensitive name."""
+    # The last value given for a name wins, whatever its casing.
+    headers = {name.lower(): (name, value) for name, value in cli_headers}
+    if api_access_token := os.getenv("API_ACCESS_TOKEN", None):
+        headers["authorization"] = ("Authorization", f"Bearer {api_access_token}")
+    if auth is not None:
+        # The auth flags own this header. DigestAuth only sets it after a 401 challenge, so
+        # anything left here would reach the upstream with the first request.
+        headers.pop("authorization", None)
+    return dict(headers.values())
+
+
 def _handle_sse_client_mode(
     args_parsed: argparse.Namespace,
     logger: logging.Logger,
@@ -443,14 +459,6 @@ def _handle_sse_client_mode(
         )
     # Start a client connected to the SSE server, and expose as a stdio server
     logger.debug("Starting SSE/StreamableHTTP client and stdio server")
-    headers = dict(args_parsed.headers)
-    if api_access_token := os.getenv("API_ACCESS_TOKEN", None):
-        # Header names are case-insensitive: drop any spelling given with --headers so the
-        # upstream receives exactly one Authorization header.
-        headers = {
-            name: value for name, value in headers.items() if name.lower() != "authorization"
-        }
-        headers["Authorization"] = f"Bearer {api_access_token}"
 
     # Collect client credentials if provided
     client_id = args_parsed.client_id
@@ -459,16 +467,24 @@ def _handle_sse_client_mode(
     username = args_parsed.username
     password = args_parsed.password
     digest = args_parsed.digest
+    has_oauth2_flag = client_id is not None or client_secret is not None or token_url is not None
+    has_basic_flag = username is not None or password is not None or digest
 
     auth: Auth | None = None
-    if client_id and client_secret and token_url:
+    if has_oauth2_flag and has_basic_flag:
+        logger.error(
+            "--client-id, --client-secret, and --token-url cannot be combined with "
+            "--username, --password, or --digest",
+        )
+        sys.exit(1)
+    elif client_id and client_secret and token_url:
         auth = OAuth2ClientCredentials(
             client_id=client_id,
             client_secret=client_secret,
             token_url=token_url,
             verify_ssl=verify_ssl,
         )
-    elif client_id is not None or client_secret is not None or token_url is not None:
+    elif has_oauth2_flag:
         logger.error(
             "OAuth2 client credentials require all of --client-id, --client-secret, "
             "and --token-url",
@@ -476,12 +492,13 @@ def _handle_sse_client_mode(
         sys.exit(1)
     elif username and password:
         auth = DigestAuth(username, password) if digest else BasicAuth(username, password)
-    elif username is not None or password is not None or digest:
+    elif has_basic_flag:
         logger.error("Both --username and --password are required")
         sys.exit(1)
     else:
         auth = None
 
+    headers = _build_client_headers(args_parsed.headers, auth)
     run_client = (
         run_streamablehttp_client if args_parsed.transport == "streamablehttp" else run_sse_client
     )

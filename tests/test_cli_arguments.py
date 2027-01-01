@@ -487,6 +487,68 @@ def test_partial_or_empty_basic_auth_flags_exit_without_connecting(
 
 
 @pytest.mark.parametrize(
+    "oauth_flags",
+    [
+        ["--client-id", "client-id-value"],
+        ["--client-secret", "client-secret-value"],
+        ["--token-url", "https://tokens.example/oauth"],
+        [
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "https://tokens.example/oauth",
+        ],
+    ],
+)
+@pytest.mark.parametrize(
+    "basic_flags",
+    [
+        ["--username", "user-secret"],
+        ["--username", ""],
+        ["--password", "password-secret"],
+        ["--digest"],
+        ["--username", "user-secret", "--password", "password-secret"],
+        ["--username", "user-secret", "--password", "password-secret", "--digest"],
+    ],
+)
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_oauth2_and_basic_auth_flags_together_exit_without_connecting(  # noqa: PLR0913
+    parser: ArgumentParser,
+    oauth_flags: list[str],
+    basic_flags: list[str],
+    transport: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """OAuth2 and Basic/Digest flags must fail fast instead of silently dropping one of them."""
+
+    async def must_not_connect(*_args: t.Any, **_kwargs: t.Any) -> None:  # noqa: ANN401
+        pytest.fail("conflicting auth flags must not start a client connection")
+
+    args = parser.parse_args(
+        ["--transport", transport, *oauth_flags, *basic_flags, "https://example.com/mcp"],
+    )
+    monkeypatch.setattr(cli, "run_sse_client", must_not_connect)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", must_not_connect)
+    with (
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert exc_info.value.code == 1
+    assert any(
+        record.levelno == logging.ERROR and "cannot be combined with" in record.getMessage()
+        for record in caplog.records
+    )
+    for value in (*oauth_flags, *basic_flags):
+        if value and not value.startswith("--"):
+            assert value not in caplog.text
+
+
+@pytest.mark.parametrize(
     ("auth_flags", "expected_auth"),
     [
         ([], None),
@@ -685,6 +747,148 @@ def test_api_access_token_replaces_authorization_header_in_any_case(
         **_kwargs: t.Any,  # noqa: ANN401
     ) -> None:
         captured["headers"] = headers
+
+    monkeypatch.setattr(cli, "run_sse_client", capture_run)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", capture_run)
+    _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert captured["headers"] == expected
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+@pytest.mark.parametrize(
+    "auth_flags",
+    [
+        ["--username", "user", "--password", "password"],
+        ["--username", "user", "--password", "password", "--digest"],
+        [
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "https://tokens.example/oauth",
+        ],
+    ],
+    ids=["basic", "digest", "oauth2"],
+)
+@pytest.mark.parametrize("header_name", [None, "Authorization", "authorization", "AUTHORIZATION"])
+@pytest.mark.parametrize("env_token", [None, "from-env"])
+def test_auth_flags_drop_other_authorization_headers(  # noqa: PLR0913
+    parser: ArgumentParser,
+    transport: str,
+    auth_flags: list[str],
+    header_name: str | None,
+    env_token: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Auth flags own Authorization, so neither --headers nor API_ACCESS_TOKEN may set it."""
+    if env_token is None:
+        monkeypatch.delenv("API_ACCESS_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("API_ACCESS_TOKEN", env_token)
+    header_flags = ["--headers", "X-Other", "kept"]
+    if header_name is not None:
+        header_flags += ["--headers", header_name, "Bearer from-cli"]
+    args = parser.parse_args(
+        ["--transport", transport, *auth_flags, *header_flags, "https://example.com/mcp"],
+    )
+    captured: dict[str, t.Any] = {}
+
+    async def capture_run(_url: str, **kwargs: t.Any) -> None:  # noqa: ANN401
+        captured.update(kwargs)
+
+    monkeypatch.setattr(cli, "run_sse_client", capture_run)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", capture_run)
+    _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    assert captured["auth"] is not None
+    assert captured["headers"] == {"X-Other": "kept"}
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+def test_digest_auth_sends_no_token_before_the_challenge(
+    parser: ArgumentParser,
+    transport: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first Digest request carries no Authorization; the second answers the challenge."""
+    monkeypatch.setenv("API_ACCESS_TOKEN", "from-env")
+    args = parser.parse_args(
+        [
+            "--transport",
+            transport,
+            "--username",
+            "user",
+            "--password",
+            "password",
+            "--digest",
+            "https://example.com/mcp",
+        ],
+    )
+    sent: list[str | None] = []
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers.get("Authorization"))
+        if len(sent) == 1:
+            challenge = 'Digest realm="mcp", nonce="abc", qop="auth", algorithm=SHA-256'
+            return httpx2.Response(HTTPStatus.UNAUTHORIZED, headers={"WWW-Authenticate": challenge})
+        return httpx2.Response(HTTPStatus.OK)
+
+    async def connect(
+        url: str,
+        *,
+        headers: dict[str, str],
+        auth: httpx2.Auth,
+        **_kwargs: t.Any,  # noqa: ANN401
+    ) -> None:
+        async with httpx2.AsyncClient(
+            headers=headers,
+            auth=auth,
+            transport=httpx2.MockTransport(upstream),
+        ) as client:
+            assert (await client.get(url)).status_code == HTTPStatus.OK
+
+    monkeypatch.setattr(cli, "run_sse_client", connect)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", connect)
+    _handle_sse_client_mode(args, logging.getLogger(__name__))
+
+    first, second = sent
+    assert first is None
+    assert second is not None
+    assert second.startswith('Digest username="user"')
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+@pytest.mark.parametrize(
+    ("cli_headers", "expected"),
+    [
+        (
+            [("authorization", "Bearer a"), ("Authorization", "Bearer b")],
+            {"Authorization": "Bearer b"},
+        ),
+        (
+            [("X-Api-Key", "a"), ("X-Other", "kept"), ("x-api-key", "b"), ("X-API-KEY", "c")],
+            {"X-API-KEY": "c", "X-Other": "kept"},
+        ),
+        ([("X-Api-Key", "a"), ("X-Api-Key", "b")], {"X-Api-Key": "b"}),
+    ],
+)
+def test_repeated_headers_collapse_to_the_last_value_in_any_case(
+    parser: ArgumentParser,
+    transport: str,
+    cli_headers: list[tuple[str, str]],
+    expected: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated --headers names keep only the last one, whatever their casing."""
+    monkeypatch.delenv("API_ACCESS_TOKEN", raising=False)
+    header_flags = [flag for header in cli_headers for flag in ("--headers", *header)]
+    args = parser.parse_args(["--transport", transport, *header_flags, "https://example.com/mcp"])
+    captured: dict[str, t.Any] = {}
+
+    async def capture_run(_url: str, **kwargs: t.Any) -> None:  # noqa: ANN401
+        captured.update(kwargs)
 
     monkeypatch.setattr(cli, "run_sse_client", capture_run)
     monkeypatch.setattr(cli, "run_streamablehttp_client", capture_run)
