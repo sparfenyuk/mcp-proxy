@@ -7,10 +7,12 @@ import asyncio
 import io
 import json
 import os
+import selectors
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Thread
 from typing import cast
 
 import anyio
@@ -136,6 +138,103 @@ def test_bounded_reader_rejects_oversize_payload_before_delimiter(tmp_path: Path
         reader = stdio_module._BoundedLines(source.fileno())
         with pytest.raises(ValueError, match="frame exceeds"):
             reader.readline()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX non-blocking pipes")
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param([], id="immediate-eof"),
+        pytest.param([b"on", b"e\n", b"two\nthr", b"ee\n"], id="partial-lines"),
+        pytest.param([b"one\r", b"\n", b"two\r", b"three\n"], id="split-after-cr"),
+        pytest.param([b"caf\xc3", b"\xa9\n"], id="split-utf8"),
+        pytest.param([b"one\n{unfin", b"ished"], id="eof-mid-line"),
+        pytest.param([b"one\r"], id="eof-after-cr"),
+    ],
+)
+def test_bounded_reader_waits_for_input_on_nonblocking_stdin(
+    chunks: list[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Treat an empty non-blocking descriptor as idle, waiting once per pause until EOF."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    unsent = list(chunks)
+    waits = 0
+
+    class FeedingSelector(selectors.DefaultSelector):
+        """Supply the next input only once the reader has started to wait for it."""
+
+        def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+            nonlocal waits
+            waits += 1
+            if unsent:
+                os.write(write_fd, unsent.pop(0))
+            else:
+                os.close(write_fd)
+            return super().select(timeout)
+
+    monkeypatch.setattr(selectors, "DefaultSelector", FeedingSelector)
+    payload = b"".join(chunks)
+    expected = list(io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8", errors="replace"))
+
+    with os.fdopen(read_fd, "rb", buffering=0) as source:
+        reader = stdio_module._BoundedLines(source.fileno())
+        lines: list[str] = []
+        while line := reader.readline()[0]:
+            lines.append(line)
+            assert not os.get_blocking(source.fileno())
+
+    assert lines == expected
+    assert reader.eof
+    assert waits == len(chunks) + 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX non-blocking pipes")
+@pytest.mark.parametrize("oversized", [False, True])
+def test_bounded_reader_keeps_frame_limit_on_nonblocking_stdin(oversized: bool) -> None:
+    """Apply the 4 MiB limit to a frame that arrives in many partial reads."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    payload = b"x" * _MAX_STDIN_FRAME_BYTES + (b"x" if oversized else b"\n")
+
+    def write() -> None:
+        with os.fdopen(write_fd, "wb") as sink:
+            sink.write(payload)
+
+    with os.fdopen(read_fd, "rb", buffering=0) as source:
+        reader = stdio_module._BoundedLines(source.fileno())
+        writer = Thread(target=write, daemon=True)
+        writer.start()
+        if oversized:
+            with pytest.raises(ValueError, match="frame exceeds"):
+                reader.readline()
+            assert len(reader.pending) == _MAX_STDIN_FRAME_BYTES + 1
+        else:
+            line, size = reader.readline()
+            assert line == "x" * _MAX_STDIN_FRAME_BYTES + "\n"
+            assert size == _MAX_STDIN_FRAME_BYTES
+            assert reader.readline() == ("", 0)
+        writer.join(timeout=5)
+        assert not writer.is_alive()
+
+
+def test_nonblocking_read_polls_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sleep between reads on Windows, where pipes cannot be passed to select."""
+    results: list[bytes | None] = [None, None, b"x", b""]
+    sleeps: list[float] = []
+
+    class IdleFile(io.FileIO):
+        def read(self, _size: int | None = -1, /) -> bytes | None:
+            return results.pop(0)
+
+    monkeypatch.setattr(stdio_module.sys, "platform", "win32")
+    monkeypatch.setattr(stdio_module.time, "sleep", sleeps.append)
+    with IdleFile(os.devnull) as raw:
+        assert stdio_module._read_when_ready(raw, 1) == b"x"
+        assert stdio_module._read_when_ready(raw, 1) == b""
+
+    assert sleeps == [stdio_module._WINDOWS_POLL_SECONDS] * 2
 
 
 def test_input_budget_counts_empty_frames_and_releases_for_later_traffic() -> None:
@@ -696,6 +795,69 @@ async def test_stdin_eof_after_http_acceptance_during_mcp_initialize(  # noqa: P
             for task in list(handlers):
                 task.cancel()
             await asyncio.gather(*handlers, return_exceptions=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX non-blocking pipes")
+@pytest.mark.parametrize(("transport", "path"), [("sse", "/sse"), ("streamablehttp", "/mcp")])
+async def test_stdio_bridge_serves_requests_on_nonblocking_stdin(
+    transport: str,
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stay connected through idle periods when the inherited stdin is non-blocking."""
+    monkeypatch.setattr(AppStatus, "should_exit", False)
+    monkeypatch.setattr(AppStatus, "enable_automatic_graceful_drain", False)
+    remote: Server[object] = Server("lifecycle-nonblocking")
+
+    @lists_tools(remote)
+    async def list_tools() -> list[types.Tool]:
+        return [types.Tool(name="idle", input_schema={"type": "object"})]
+
+    server = BackgroundServer(
+        uvicorn.Config(create_starlette_app(remote), port=0, log_level="error"),
+    )
+    async with server.run_in_background():
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "mcp_proxy",
+                "--transport",
+                transport,
+                server.url + path,
+                env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
+                stdin=read_fd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        finally:
+            os.close(read_fd)
+        try:
+            assert process.stdout is not None
+            with os.fdopen(write_fd, "wb", buffering=0) as stdin:
+                stdin.write(
+                    b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+                    b'{"protocolVersion":"2024-11-05","capabilities":{},'
+                    b'"clientInfo":{"name":"test","version":"1"}}}\n',
+                )
+                initialized = json.loads(
+                    await asyncio.wait_for(process.stdout.readline(), timeout=10),
+                )
+                assert initialized["id"] == 1
+                stdin.write(
+                    b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+                    b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n',
+                )
+                listed = json.loads(await asyncio.wait_for(process.stdout.readline(), timeout=10))
+                assert [tool["name"] for tool in listed["result"]["tools"]] == ["idle"]
+            _, stderr = await asyncio.wait_for(process.communicate(), timeout=8)
+            assert process.returncode == 0, stderr.decode()
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.communicate()
 
 
 @pytest.mark.parametrize("transport", ["sse", "streamablehttp"])

@@ -1,8 +1,11 @@
 """Tie remote client lifetimes to the local stdio connection."""
 
 import asyncio
+import io
 import os
+import selectors
 import sys
+import time
 from collections import deque
 from collections.abc import AsyncIterator
 from concurrent.futures import Future
@@ -18,6 +21,7 @@ from mcp.shared.message import SessionMessage
 
 _MAX_FRAME_BYTES = 4 * 1024 * 1024
 _MAX_QUEUED_FRAMES = 128
+_WINDOWS_POLL_SECONDS = 0.01
 
 
 class _InputBudget:
@@ -43,6 +47,24 @@ class _InputBudget:
             raise AssertionError("input frame accounting became negative")
 
 
+def _read_when_ready(raw: io.FileIO, size: int) -> bytes:
+    """Read up to ``size`` bytes, waiting for input if the descriptor is non-blocking.
+
+    ``FileIO.read`` returns ``None`` when a non-blocking descriptor has no input yet, and
+    ``b""`` only at EOF. ``O_NONBLOCK`` belongs to the open file description, which other
+    processes may share and change at any time, so wait for input instead of clearing it.
+    """
+    while (chunk := raw.read(size)) is None:
+        if sys.platform == "win32":
+            # Windows can only select on sockets.
+            time.sleep(_WINDOWS_POLL_SECONDS)
+        else:
+            with selectors.DefaultSelector() as selector:
+                selector.register(raw, selectors.EVENT_READ)
+                selector.select()
+    return chunk
+
+
 class _BoundedLines:
     def __init__(self, fd: int) -> None:
         self.fd = fd
@@ -66,7 +88,7 @@ class _BoundedLines:
                     stop = end + 1
                     if self.pending[end] == ord("\r"):
                         if stop == len(self.pending) and not self.eof:
-                            extra = raw.read(1)
+                            extra = _read_when_ready(raw, 1)
                             self.eof = not extra
                             self.pending.extend(extra)
                         if self.pending[stop : stop + 1] == b"\n":
@@ -82,7 +104,7 @@ class _BoundedLines:
                     self.pending.clear()
                     return payload.decode("utf-8", errors="replace"), len(payload)
                 scan_from = len(self.pending)
-                chunk = raw.read(min(8192, _MAX_FRAME_BYTES + 1 - len(self.pending)))
+                chunk = _read_when_ready(raw, min(8192, _MAX_FRAME_BYTES + 1 - len(self.pending)))
                 self.eof = not chunk
                 self.pending.extend(chunk)
 
