@@ -31,7 +31,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from .proxy_server import ElicitationRouter, create_proxy_server
 
@@ -412,7 +412,7 @@ def _session_manager_options(
     return options
 
 
-def create_single_instance_routes(
+def create_single_instance_routes(  # noqa: C901
     mcp_server_instance: MCPServerSDK[object],
     *,
     stateless_instance: bool,
@@ -440,12 +440,20 @@ def create_single_instance_routes(
         **manager_options,
     )
 
-    async def handle_sse_instance(request: Request) -> Response:
+    async def handle_sse_instance(scope: Scope, receive: Receive, send: Send) -> None:
+        response_started = False
+
+        async def record_response_start(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
         try:
             async with sse_transport.connect_sse(
-                request.scope,
-                request.receive,
-                request._send,  # noqa: SLF001
+                scope,
+                receive,
+                record_response_start,
             ) as (read_stream, write_stream):
                 _update_global_activity()
                 _global_status["active_sse_connections"] += 1
@@ -457,15 +465,15 @@ def create_single_instance_routes(
                     )
                 finally:
                     _global_status["active_sse_connections"] -= 1
-        except Exception:  # noqa: BLE001
-            # SSE response already started — cannot send HTTP error response.
-            # Log and let the connection close gracefully.
+        except Exception:
+            if not response_started:
+                raise
+            # The transport owns the response; never start another one.
             logger.warning(
                 "SSE connection for '%s' terminated with error (upstream disconnect?)",
                 mcp_server_instance.name,
                 exc_info=True,
             )
-        return Response()
 
     async def handle_streamable_http_instance(scope: Scope, receive: Receive, send: Send) -> None:
         _update_global_activity()
@@ -501,7 +509,7 @@ def create_single_instance_routes(
             include_in_schema=False,
         ),
         Mount("/mcp", app=handle_streamable_http_instance),
-        Route("/sse", endpoint=handle_sse_instance),
+        Route("/sse", endpoint=_ASGIEndpointAdapter(handle_sse_instance), methods=["GET", "HEAD"]),
         Mount("/messages/", app=sse_transport.handle_post_message),
     ]
     return routes, http_session_manager
