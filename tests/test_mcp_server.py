@@ -33,6 +33,9 @@ from sse_starlette import sse as sse_module
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import Response
+from starlette.routing import Mount
+from starlette.types import Message, Receive, Scope, Send
 
 from mcp_proxy.__main__ import _setup_logging
 from mcp_proxy.httpx_client import custom_httpx_client
@@ -3204,3 +3207,72 @@ async def test_stateless_sse_still_requires_initialize() -> None:
         assert isinstance(response.message, types.JSONRPCError)
         assert response.message.error.code == types.INVALID_PARAMS
         assert "before initialization" in response.message.error.message
+
+
+@pytest.mark.parametrize("prefix", ["", "/servers/test"])
+async def test_sse_disconnect_sends_only_one_response(prefix: str) -> None:
+    """Closing an SSE stream must not start a second HTTP response."""
+    routes, _manager = create_single_instance_routes(Server("test"), stateless_instance=False)
+    app = Starlette(routes=[Mount(prefix, routes=routes)] if prefix else routes)
+    endpoint_sent = anyio.Event()
+    messages: list[Message] = []
+
+    async def receive() -> Message:
+        await endpoint_sent.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+        if message["type"] == "http.response.body" and b"event: endpoint" in message.get(
+            "body", b""
+        ):
+            endpoint_sent.set()
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"{prefix}/sse",
+        "raw_path": f"{prefix}/sse".encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"localhost"), (b"accept", b"text/event-stream")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("localhost", 80),
+    }
+
+    async with _isolated_sse_server_lifetime():
+        with anyio.fail_after(5):
+            await app(scope, receive, send)
+
+    starts = [message for message in messages if message["type"] == "http.response.start"]
+    assert endpoint_sent.is_set()
+    assert len(starts) == 1
+    assert starts[0]["status"] == 200
+    assert any(f"{prefix}/messages/".encode() in message.get("body", b"") for message in messages)
+
+
+@pytest.mark.parametrize("headers_sent", [True, False])
+async def test_sse_transport_error_preserves_response_status(headers_sent: bool) -> None:
+    """An SSE error must preserve a transport response or propagate a pre-response error."""
+
+    @contextlib.asynccontextmanager
+    async def rejected(
+        _self: object, scope: Scope, receive: Receive, send: Send
+    ) -> t.AsyncIterator[None]:
+        if headers_sent:
+            await Response(status_code=403)(scope, receive, send)
+        raise ValueError("Rejected")
+        yield  # pragma: no cover
+
+    routes, _manager = create_single_instance_routes(Server("test"), stateless_instance=False)
+    app = Starlette(routes=routes)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        with patch("mcp_proxy.mcp_server.SseServerTransport.connect_sse", rejected):
+            response = await client.get("/sse")
+    assert response.status_code == (403 if headers_sent else 500)
