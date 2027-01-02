@@ -391,6 +391,106 @@ async def test_loopback_and_wildcard_origin_keep_expected_authority_behavior(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "browser_origin"),
+    [
+        ("https://App.Example.com", b"https://app.example.com"),
+        ("HTTPS://APP.EXAMPLE.COM:8443", b"https://app.example.com:8443"),
+        ("http://[2001:DB8::1]:3000", b"http://[2001:db8::1]:3000"),
+        ("https://app.example.com", b"https://app.example.com"),
+    ],
+)
+async def test_configured_origin_case_does_not_block_cors(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str,
+    browser_origin: bytes,
+) -> None:
+    """Browsers send a lowercase Origin, whatever case the operator configured."""
+    results: dict[str, tuple[list[dict[str, Any]], int]] = {}
+
+    async def capture_app(app: Any) -> None:  # noqa: ANN401
+        preflight = (b"access-control-request-method", b"GET")
+        for name, origin in (("allowed", browser_origin), ("foreign", b"https://evil.example")):
+            headers = [(b"host", b"localhost"), (b"origin", origin)]
+            results[f"{name}-get"] = await _request(app, "/status", headers)
+            results[f"{name}-preflight"] = await _request(
+                app, "/status", [*headers, preflight], method="OPTIONS"
+            )
+
+    await _run_production_server(
+        monkeypatch,
+        MCPServerSettings(bind_host="127.0.0.1", port=0, allow_origins=[configured]),
+        capture_app,
+    )
+
+    for name in ("allowed-get", "allowed-preflight"):
+        start = results[name][0][0]
+        assert start["status"] == 200, name
+        assert dict(start["headers"])[b"access-control-allow-origin"] == browser_origin, name
+    for name in ("foreign-get", "foreign-preflight"):
+        start = results[name][0][0]
+        assert start["status"] == 403, name
+        assert b"access-control-allow-origin" not in dict(start["headers"]), name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_origins", [["*"], ["null"], ["https://App.Example.com", "null"]])
+async def test_only_the_exact_null_origin_is_opaque(
+    monkeypatch: pytest.MonkeyPatch,
+    allow_origins: list[str],
+) -> None:
+    """Ignoring case in configured origins never turns a raw ``NULL`` into ``null``."""
+    statuses: dict[bytes, int] = {}
+
+    async def capture_app(app: Any) -> None:  # noqa: ANN401
+        for origin in (b"null", b"NULL", b"Null"):
+            messages, _ = await _request(
+                app, "/status", [(b"host", b"localhost"), (b"origin", origin)]
+            )
+            statuses[origin] = messages[0]["status"]
+
+    await _run_production_server(
+        monkeypatch,
+        MCPServerSettings(bind_host="127.0.0.1", port=0, allow_origins=allow_origins),
+        capture_app,
+    )
+
+    assert statuses == {b"null": 200, b"NULL": 403, b"Null": 403}
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_authority_bytes_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C1 controls and other non-ASCII bytes are malformed even when any Origin is allowed."""
+    statuses: dict[tuple[bytes, bytes], int] = {}
+    hosts = [b"localhost" + bytes([byte]) for byte in (0x80, 0x9F, 0xE9, 0xFF)]
+    origins = [b"https://caf" + bytes([byte]) + b".test" for byte in (0x80, 0x9F, 0xE9, 0xFF)]
+    origins.append(b"https://x.test\x80")
+
+    async def capture_app(app: Any) -> None:  # noqa: ANN401
+        for name, values in ((b"host", hosts), (b"origin", origins)):
+            for value in values:
+                headers = [(name, value)]
+                if name == b"origin":
+                    headers.append((b"host", b"localhost"))
+                messages, body_reads = await _request(app, "/status", headers)
+                statuses[name, value] = messages[0]["status"]
+                assert body_reads == 0
+
+    await _run_production_server(
+        monkeypatch,
+        MCPServerSettings(bind_host="127.0.0.1", port=0, allow_origins=["*"]),
+        capture_app,
+    )
+
+    assert statuses == {
+        **{(b"host", value): 421 for value in hosts},
+        **{(b"origin", value): 403 for value in origins},
+    }
+
+
+@pytest.mark.asyncio
 async def test_configured_authorities_remain_independent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -489,6 +589,53 @@ async def test_nonloopback_ipv6_bind_uses_bracketed_exact_authorities(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "bind_host",
+    [
+        "0.0.0.0",  # noqa: S104
+        "::",
+        "::0",
+        "0:0:0:0:0:0:0:0",
+        "::0.0.0.0",
+    ],
+)
+async def test_wildcard_bind_spellings_do_not_imply_trust(
+    monkeypatch: pytest.MonkeyPatch,
+    bind_host: str,
+) -> None:
+    """An all-interfaces bind stays untrusted in any standard IPv4 or IPv6 notation."""
+    statuses: dict[str, int] = {}
+    authority = f"[{bind_host}]" if ":" in bind_host else bind_host
+
+    async def capture_app(app: Any) -> None:  # noqa: ANN401
+        cases = {
+            "bare-host": [(b"host", authority.encode())],
+            "host-with-port": [(b"host", f"{authority}:8123".encode())],
+            "origin": [
+                (b"host", b"localhost:8123"),
+                (b"origin", f"http://{authority}:8123".encode()),
+            ],
+            "loopback-host": [(b"host", b"localhost:8123")],
+        }
+        for name, headers in cases.items():
+            messages, _ = await _request(app, "/status", headers)
+            statuses[name] = messages[0]["status"]
+
+    await _run_production_server(
+        monkeypatch,
+        MCPServerSettings(bind_host=bind_host, port=8123),
+        capture_app,
+    )
+
+    assert statuses == {
+        "bare-host": 421,
+        "host-with-port": 421,
+        "origin": 403,
+        "loopback-host": 200,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("port", "host", "origin"),
     [
         (80, "example.com", "http://example.com"),
@@ -539,6 +686,8 @@ async def test_nonloopback_bind_derives_default_and_maximum_port_origins(
         (["example.com "], None),
         (["example.com\x01"], None),
         (["example.com\x7f"], None),
+        (["example.com\x80"], None),
+        (["caf\xe9.example"], None),
         (["ab@evil.example:*"], None),
         (None, [""]),
         (None, ["https://example.com/"]),
@@ -548,6 +697,9 @@ async def test_nonloopback_bind_derives_default_and_maximum_port_origins(
         (None, ["https://example.com#"]),
         (None, ["https://[::1"]),
         (None, ["https://example.com\x01"]),
+        (None, ["https://example.com\x9f"]),
+        (None, ["https://caf\xe9.example"]),
+        (None, ["NULL"]),
         (None, ["ftp://example.com"]),
     ],
 )
@@ -595,6 +747,22 @@ async def test_bind_host_cannot_include_its_own_port(bind_host: str) -> None:
     with (
         patch("mcp_proxy.mcp_server.stdio_client") as stdio_client,
         pytest.raises(ValueError, match="Invalid server bind host"),
+    ):
+        await run_mcp_server(MCPServerSettings(bind_host=bind_host, port=8080), params, {})
+    stdio_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bind_host",
+    ["[::1]", "[2001:db8::1]", "[[::1]]", "127.0.0.1]", "[::1", "[::]", "[localhost]"],
+)
+async def test_bracketed_bind_host_fails_before_child_start(bind_host: str) -> None:
+    """The listener cannot resolve brackets, so they fail before a backend starts."""
+    params = StdioServerParameters(command=sys.executable, args=["-c", _INITIALIZING_STDIO_SERVER])
+    with (
+        patch("mcp_proxy.mcp_server.stdio_client") as stdio_client,
+        pytest.raises(ValueError, match=r"Invalid server bind host.*remove the brackets"),
     ):
         await run_mcp_server(MCPServerSettings(bind_host=bind_host, port=8080), params, {})
     stdio_client.assert_not_called()

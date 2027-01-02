@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import hmac
+import ipaddress
 import logging
 import math
 import os
@@ -39,8 +40,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_EXPOSE_HEADERS: Final[tuple[str, ...]] = ("mcp-session-id",)
 _LOOPBACK_HOSTS: Final[tuple[str, ...]] = ("localhost", "127.0.0.1", "[::1]")
-# These identify bind values that must not imply trusted Host authorities.
-_WILDCARD_BIND_HOSTS: Final[frozenset[str]] = frozenset({"0.0.0.0", "::"})  # noqa: S104
 _CONTROL_CHAR_START: Final[int] = 32
 _DELETE_CHAR: Final[int] = 127
 _MAX_PORT: Final[int] = 65535
@@ -94,8 +93,9 @@ def _valid_bearer_token(token: str) -> bool:
     return _valid_bearer_token_bytes(token_bytes)
 
 
-def _has_whitespace_or_control(value: str) -> bool:
-    return any(
+def _has_unsafe_character(value: str) -> bool:
+    """Flag characters that a serialized authority or Origin never contains."""
+    return not value.isascii() or any(
         character.isspace()
         or ord(character) < _CONTROL_CHAR_START
         or ord(character) == _DELETE_CHAR
@@ -134,7 +134,7 @@ def _valid_parsed_authority(authority: str) -> bool:
 
 def _valid_authority(value: str, *, allow_wildcard_port: bool = False) -> bool:
     """Accept one host authority, with an optional terminal wildcard port for policy entries."""
-    if not value or value != value.strip() or _has_whitespace_or_control(value):
+    if not value or value != value.strip() or _has_unsafe_character(value):
         return False
     wildcard_port = value.endswith(":*")
     if not _valid_wildcard_port(value, allow_wildcard_port):
@@ -166,7 +166,7 @@ def _valid_origin(value: str) -> bool:
     """Accept a serialized HTTP Origin value or the opaque ``null`` origin."""
     if value == "null":
         return True
-    if "?" in value or "#" in value or value != value.strip() or _has_whitespace_or_control(value):
+    if "?" in value or "#" in value or value != value.strip() or _has_unsafe_character(value):
         return False
     try:
         parsed = urlsplit(value)
@@ -180,12 +180,25 @@ def _bracket_host(host: str) -> str:
     return f"[{host}]" if ":" in host else host
 
 
+def _is_wildcard_bind_host(host: str) -> bool:
+    """Recognize the unspecified address in any standard IP notation, such as ``::0``."""
+    try:
+        return ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        return False
+
+
 def _configured_bind_authorities(
     settings: MCPServerSettings,
 ) -> tuple[list[str], list[str]]:
     """Return Host and Origin entries implied by one concrete bind address."""
-    bind_host = settings.bind_host.strip("[]")
-    if bind_host in _WILDCARD_BIND_HOSTS:
+    bind_host = settings.bind_host
+    # Brackets belong to URL authorities, not to the address passed to the listener.
+    if "[" in bind_host or "]" in bind_host:
+        message = f"Invalid server bind host: {bind_host!r} (remove the brackets)"
+        raise ValueError(message)
+    # A wildcard bind must not imply trusted Host authorities.
+    if _is_wildcard_bind_host(bind_host):
         return [], []
 
     formatted_host = _bracket_host(bind_host)
@@ -214,16 +227,15 @@ def _configured_allowed_hosts(hosts: list[str] | None) -> list[str]:
     return allowed_hosts
 
 
-def _configured_allowed_origins(
-    origins: list[str] | None,
-    allowed_origins: list[str],
-) -> list[str]:
+def _configured_allowed_origins(origins: list[str] | None) -> list[str]:
+    """Validate configured origins, then lowercase them to match what browsers send."""
+    allowed_origins = []
     for origin in origins or []:
         if origin not in {"*", "null"} and not _valid_origin(origin):
             message = f"Invalid allowed Origin: {origin!r}"
             raise ValueError(message)
-        if origin not in allowed_origins:
-            allowed_origins.append(origin)
+        # A valid Origin is only a scheme, host and port, so this changes no other component.
+        allowed_origins.append(origin.lower())
     return allowed_origins
 
 
@@ -246,7 +258,7 @@ def _create_transport_security_settings(
     allowed_hosts.extend(bind_hosts)
     allowed_origins.extend(bind_origins)
     allowed_hosts.extend(_configured_allowed_hosts(settings.allowed_hosts))
-    _configured_allowed_origins(settings.allow_origins, allowed_origins)
+    allowed_origins.extend(_configured_allowed_origins(settings.allow_origins))
 
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -701,11 +713,7 @@ def _log_server_urls(
 ) -> None:
     """Log the SSE and StreamableHTTP endpoints for active backends."""
     dynamic_port = settings.port == 0
-    base_url = (
-        ""
-        if dynamic_port
-        else f"http://{_bracket_host(settings.bind_host.strip('[]'))}:{settings.port}"
-    )
+    base_url = "" if dynamic_port else f"http://{_bracket_host(settings.bind_host)}:{settings.port}"
     prefixes = [""] if default_server_params else []
     prefixes.extend(f"/servers/{name}" for name in active_named_server_params)
     if not prefixes:
@@ -841,7 +849,8 @@ async def _serve_mcp_server(
             middleware.append(
                 Middleware(
                     CORSMiddleware,
-                    allow_origins=mcp_settings.allow_origins,
+                    # CORSMiddleware compares origins case-sensitively.
+                    allow_origins=_configured_allowed_origins(mcp_settings.allow_origins),
                     allow_methods=["*"],
                     allow_headers=["*"],
                     expose_headers=mcp_settings.expose_headers,
@@ -913,6 +922,10 @@ async def run_mcp_server(
         raise ValueError("initialization_timeout must be a finite number greater than zero")
 
     security_settings = _create_transport_security_settings(mcp_settings)
+    if not mcp_settings.json_response:
+        # Each backend builds its own router after its child starts. Build one here so an
+        # invalid MCP_PROXY_ELICITATION_TIMEOUT fails first. Buffered mode never reads it.
+        ElicitationRouter()
     named_server_params = {} if named_server_params is None else named_server_params
     stdio_exit = _StdioExitWatch()
     sigterm_received = False

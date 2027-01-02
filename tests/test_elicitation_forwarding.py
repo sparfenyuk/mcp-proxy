@@ -14,19 +14,22 @@ import subprocess
 import sys
 import typing as t
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import httpx2
 import pytest
 from mcp import types
 from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import Server
 
+from mcp_proxy.mcp_server import MCPServerSettings, run_mcp_server
 from mcp_proxy.proxy_server import ElicitationRouter, create_proxy_server
 from tests.in_memory import create_connected_server_and_client_session, lists_tools
 from tests.test_mcp_server import _stop_stdio_proxy, _wait_for_proxy_url
+from tests.test_transport_security import _request, _run_production_server
 
 FORM_PARAMS = types.ElicitRequestFormParams(
     message="Approve this?",
@@ -238,6 +241,46 @@ def test_invalid_elicitation_environment_does_not_break_buffered_cli() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("value", ["invalid", "nan", "inf", "0", "-1"])
+async def test_invalid_elicitation_environment_fails_before_child_start(
+    monkeypatch: pytest.MonkeyPatch, *, value: str, named: bool
+) -> None:
+    """With an open response stream, a bad deadline never starts a backend process."""
+    monkeypatch.setenv("MCP_PROXY_ELICITATION_TIMEOUT", value)
+    params = StdioServerParameters(command=sys.executable, args=["-c", ""])
+    with (
+        patch("mcp_proxy.mcp_server.stdio_client") as stdio_client,
+        pytest.raises(ValueError, match=r"finite.*positive|could not convert"),
+    ):
+        await run_mcp_server(
+            MCPServerSettings(bind_host="127.0.0.1", port=0, json_response=False),
+            None if named else params,
+            {"proof": params} if named else {},
+        )
+    stdio_client.assert_not_called()
+
+
+async def test_invalid_elicitation_environment_does_not_break_buffered_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Buffered mode starts its backends and serves without reading the deadline."""
+    monkeypatch.setenv("MCP_PROXY_ELICITATION_TIMEOUT", "invalid")
+    statuses: list[int] = []
+
+    async def probe(app: t.Any) -> None:  # noqa: ANN401
+        messages, _ = await _request(app, "/status", [(b"host", b"localhost")])
+        statuses.append(messages[0]["status"])
+
+    await _run_production_server(
+        monkeypatch,
+        MCPServerSettings(bind_host="127.0.0.1", port=0, json_response=True),
+        probe,
+    )
+
+    assert statuses == [200]
 
 
 _ELICITATION_BACKEND = """import json,sys
