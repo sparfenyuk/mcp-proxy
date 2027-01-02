@@ -3,7 +3,8 @@
 import math
 import time
 from collections.abc import AsyncGenerator
-from typing import NoReturn
+from http import HTTPStatus
+from typing import NoReturn, TypeGuard
 
 import anyio
 import httpx2
@@ -12,6 +13,11 @@ from .httpx_client import custom_httpx_client
 
 _EARLY_EXPIRY_SECONDS = 30
 _TOKEN_TIMEOUT_SECONDS = 60
+
+
+def _is_bearer_token(token: object) -> TypeGuard[str]:
+    """Accept only visible ASCII, which is always safe in an Authorization header."""
+    return isinstance(token, str) and token != "" and all("!" <= char <= "~" for char in token)
 
 
 class OAuth2ClientCredentials(httpx2.Auth):
@@ -45,13 +51,20 @@ class OAuth2ClientCredentials(httpx2.Auth):
         self,
         request: httpx2.Request,
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        """Add a current token to the request."""
+        """Add a current token to the request and forget the token if the server rejects it."""
         async with self._lock:
             if not time.monotonic() < self._expires_at:
                 await self._fetch_token()
             token = self._token
         request.headers["Authorization"] = f"Bearer {token}"
-        yield request
+        response = yield request
+        if response.status_code == HTTPStatus.UNAUTHORIZED:
+            # The rejected request is not replayed, because it may not be idempotent. Another
+            # request may have fetched a newer token in the meantime, which must stay cached.
+            async with self._lock:
+                if self._token == token:
+                    self._token = ""
+                    self._expires_at = 0.0
 
     async def _fetch_token(self) -> None:
         # Token and resource requests share the CLI trust setting, including custom CAs.
@@ -72,9 +85,9 @@ class OAuth2ClientCredentials(httpx2.Auth):
             token = body["access_token"]
             # Without expires_in the lifetime is unknown, so the next request fetches a new token.
             lifetime = float(body.get("expires_in") or 0)
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             token = None
-        if not isinstance(token, str) or not token or not math.isfinite(lifetime):
+        if not _is_bearer_token(token) or not math.isfinite(lifetime):
             message = "OAuth2 token response is invalid"
             raise httpx2.RequestError(message, request=response.request)
         self._token = token
