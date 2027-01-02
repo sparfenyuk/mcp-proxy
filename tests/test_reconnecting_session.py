@@ -1296,7 +1296,6 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
     invalidated_sessions: set[str] = set()
     effects: list[str] = []
     requests: list[dict[str, object]] = []
-    failed_lists: list[str | None] = []
     responses: dict[int, dict[str, object]] = {}
     response_available = asyncio.Event()
     handlers: set[asyncio.Task[object]] = set()
@@ -1378,8 +1377,6 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
             elif rpc_method == "notifications/initialized":
                 await respond(writer, 202)
             elif session_id in invalidated_sessions:
-                if rpc_method == "tools/list":
-                    failed_lists.append(session_id)
                 await respond(writer, 404)
             elif rpc_method == "tools/list":
                 result = {
@@ -1395,16 +1392,18 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
                 )
             elif rpc_method == "tools/call":
                 effects.append(session_id or "sessionless")
-                result = {"content": [{"type": "text", "text": f"effect-{len(effects)}"}]}
-                await respond(
-                    writer,
-                    200,
-                    {"jsonrpc": "2.0", "id": message["id"], "result": result},
-                    "Mcp-Protocol-Version: 2025-11-25\r\n",
-                )
                 arguments = message["params"].get("arguments", {})
                 if arguments.get("invalidate_after_effect"):
                     invalidated_sessions.add(session_id or "")
+                    await respond(writer, 404)
+                else:
+                    result = {"content": [{"type": "text", "text": f"effect-{len(effects)}"}]}
+                    await respond(
+                        writer,
+                        200,
+                        {"jsonrpc": "2.0", "id": message["id"], "result": result},
+                        "Mcp-Protocol-Version: 2025-11-25\r\n",
+                    )
             else:
                 await respond(writer, 404)
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -1545,7 +1544,6 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
         recovered = await wait_response(5)
         recovered_result = recovered.get("result")
         assert isinstance(recovered_result, dict)
-        assert failed_lists == ["s1"]
         if change_vendor:
             assert recovered_result["isError"] is True
             assert "handshake changed; restart" in recovered_result["content"][0]["text"]
@@ -1587,20 +1585,6 @@ async def test_cli_session_loss_recovers_on_later_explicit_request_without_repla
             == FOUR_TOOL_CALLS
         )
         assert effects == ["s1", "s1", "s2", "s2"]
-        assert failed_lists == ["s1"]
-        effect_index = next(
-            index
-            for index, item in enumerate(requests)
-            if item["rpc_method"] == "tools/call" and item["session_id"] == "s1"
-        )
-        failed_list_index = next(
-            index
-            for index, item in enumerate(requests)
-            if item["rpc_method"] == "tools/list"
-            and item["session_id"] == "s1"
-            and index > effect_index
-        )
-        assert failed_list_index > effect_index
         assert process.returncode is None
         os.fstat(retained_stdin)
     finally:

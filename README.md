@@ -35,7 +35,9 @@ The `mcp-proxy` is a tool that lets you switch between server transports. There 
 Tool calls preserve upstream MCP protocol errors, including their error code and
 data. This lets clients handle errors such as URL elicitation required (`-32042`)
 without losing the authorization URL. Ordinary tool execution failures remain
-`isError` tool results. The proxy does not retry failed tool calls.
+`isError` tool results. The proxy does not retry failed tool calls. It also does
+not check a result against the tool's `outputSchema`: the tool has run by then, so
+that check is left to the client.
 
 Requires Python 3.11 or later. This source uses MCP Python SDK v2 (`mcp>=2.4.1,<3`)
 and `httpx2`; it can share an environment with SDK v2 servers, including

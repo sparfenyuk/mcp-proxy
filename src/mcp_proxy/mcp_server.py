@@ -619,7 +619,11 @@ async def _prepare_stdio_server_routes(
     # delivered would turn a server's non-interactive fallback into a hang.
     elicitation_router = ElicitationRouter() if not settings.json_response else None
     session = await stack.enter_async_context(
-        ClientSession(*stdio_streams, elicitation_callback=elicitation_router),
+        ClientSession(
+            *stdio_streams,
+            elicitation_callback=elicitation_router,
+            validate_tool_results=False,
+        ),
     )
     stdio_exit.startup_stage = "initialize"
     with anyio.fail_after(settings.initialization_timeout):
